@@ -23,6 +23,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `ears focus-target keyboard|mouse|toggle|status` and the
   `focus-target-*` command socket verbs switch it at runtime, persisted in
   `$XDG_STATE_HOME/ears/focus-target`. Covers VAD, the TUI and push-to-talk.
+- overlay: command mode pulses a dim violet while its embeddings load, and
+  a missing configured mic (ears on a fallback one) shows as a warning rim.
+  Ported from HAIos (hai-os#753).
+
+### Fixed
+
+- overlay: `ears-overlay run` stops a scene `start` left detached, so
+  autostart and the user unit no longer draw two lights.
 
 ## [1.3.0] - 2026-11-23
 
