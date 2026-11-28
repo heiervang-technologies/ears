@@ -1,6 +1,7 @@
 # RFC 0005: foregrounder, one visual layer for every way of communicating
 
-Status: draft for review, 2026-11-30. Amends RFC 0004 (ears-desktop),
+Status: draft, reviewed by osiris (friend and hai-os owner) 2026-11-30;
+cleared for migration step 1. Amends RFC 0004 (ears-desktop),
 section "The light on both platforms". Design only; no code lands with this
 RFC.
 
@@ -14,9 +15,11 @@ says both things it does: it lies in the foreground, and it grounds you.
 Speech is the first modality, not the only one. Gestures, sign language and
 drawing are expected to follow. So foregrounder does not belong to ears:
 
-- foregrounder is its **own package in the friend family** (friend is the
+- foregrounder is its **own repo in the friend family** (friend is the
   connector between people and machines; HAIos ships both in the flagship
-  version).
+  version). hai-os pins it like friend and ears, through the
+  `scripts/lib/stage-friend.sh` path (`FOREGROUNDER_REF`): pinned,
+  checksummed, never vendored.
 - **ears is a provider**: it publishes `ears feed` (RFC 0004) and never
   depends on foregrounder at run time.
 - The ears installer **selects** foregrounder where the desktop can host it,
@@ -61,9 +64,10 @@ Non-goals:
 
 | part | owns | does not |
 |---|---|---|
-| **provider** (ears, `say`, later others) | what is happening: mode, health, level, the words | colours, layout, drawing |
+| **provider** (ears, `say`, later others), owned by whoever writes the fact | what is happening: mode, health, level, the words | colours, layout, drawing |
 | **foregrounder** | how it looks: palette, scene, animation, layout per screen | reading mics, guessing state from runtime files |
 | **renderer** | drawing one feed on one platform | any logic of its own |
+| **other consumers** (friend's mascot) | reacting to the same feed | reading ears' PID or state files |
 | **installer** (ears, friend, hai-os setup) | choosing a renderer | shipping a copy of one |
 
 Today's feed sends `tone` (a colour) with every line. Under this RFC the
@@ -78,8 +82,18 @@ test against. Providers do not keep their own copy of it.
 - A provider is a **command that writes JSON lines to stdout**: `ears feed`,
   and for agent speech a small reader of `say`'s talking flag (today's
   `speaker()` in ears #302).
-- Every line names its **source** and **modality** (`speech`, later
-  `gesture`, `sign`, `drawing`), then the content: state, level, text, who.
+- Every line carries the contract version **`v`** (from version 0), its
+  **source** and **modality** (`speech`, later `gesture`, `sign`,
+  `drawing`), then the content: state, level, text, who. Dropping `tone` is
+  a version bump providers can test against, not a silent change.
+- foregrounder ships **no providers**. Each provider lives with the owner
+  of the fact it reports: `ears feed` in ears; the `say` provider in
+  agent-tools next to `say` (`say --provider` or `say-feed`), so the
+  talking flag's writer and reader change together. Its body is today's
+  `speaker()` from ears #302, and it should also cover lines holocall
+  reroutes (call, group, voicemsg), which write no talking flag today.
+  `say` must stop leaving `talking/*.json.tmp.<pid>` files before a provider
+  globs that folder.
 - A provider **registers** by installing a descriptor,
   `~/.local/share/foregrounder/providers/<name>.toml`, holding the command
   to run. Uninstalling the provider removes it. foregrounder runs every
@@ -88,14 +102,31 @@ test against. Providers do not keep their own copy of it.
 - When the HAIos state bus carries the same facts (RFC-HANDS-FREE H2, the
   speaking record), the `say` provider becomes a reader of the bus. The
   bus is a source for a provider, not a second path into foregrounder.
+- Other consumers read the same feed. friend's mascot, whose listening
+  gesture reads ears' VAD state files today, moves to the feed, so no second
+  state-guessing path survives.
+
+### Provider lifecycle
+
+A provider that dies or prints garbage never takes foregrounder down:
+
+- A provider that exits is restarted with backoff (1 s doubling to 30 s);
+  its part of the scene goes dark meanwhile.
+- Lines are bounded in size (64 KiB); a longer one is dropped.
+- A line that fails the schema is dropped and counted; the counts show in
+  `foregrounder status`.
 
 ## One instance
 
 - foregrounder takes a lock in `$XDG_RUNTIME_DIR/foregrounder/lock`. A second
-  start hands its arguments to the running one or exits.
+  start exits 0 and says one is already running. It passes nothing to the
+  running one: there is no channel into foregrounder.
 - `ears-overlay` and `haios-ears-led` become thin aliases that start
   foregrounder, then are removed after one release.
 - The scene for each screen is drawn once, whoever asked for it.
+- Until the lock lands (migration step 3), hai-os guards its autostart:
+  `haios-ears-led` skips when the ears overlay user unit is active. Both
+  autostarts firing is the likely cause of the stacked lights on 11-29.
 
 ## Selecting a renderer
 
@@ -112,7 +143,8 @@ same user can log into Hyprland one day and GNOME the next.
 - The installer asks once (`--foregrounder` / `--no-foregrounder`), like the
   overlay question today, and installs foregrounder from its own release,
   pinned and checksummed. ears does not vendor it.
-- HAIos installs foregrounder with friend by default.
+- HAIos installs foregrounder with friend by default, choosing the renderer
+  with the same layer-shell detection ears-overlay uses today.
 - The fallback is a renderer only: same feed, same contract, same palette
   data from foregrounder's repo.
 
@@ -125,8 +157,8 @@ same user can log into Hyprland one day and GNOME the next.
   providers.
 - `ears-overlay stays the binary on Linux` becomes: `ears-overlay` is an
   alias for one release, then removed.
-- `ears feed` gains `source` and `modality`, and drops `tone` once
-  foregrounder ships its palette.
+- `ears feed` gains `v`, `source` and `modality`, and drops `tone` (a
+  version bump) once foregrounder ships its palette.
 
 ## Migration
 
@@ -141,15 +173,15 @@ Each step leaves a working desktop.
    foregrounder; `extensions/overlay` and `haios-ears-led` become aliases.
 5. **Remove the copies** one release later.
 
+## Decided in review
+
+1. Home: its own repo in the friend family, pinned by hai-os like friend
+   and ears (one toolchain and one release cadence per repo).
+2. The `say` provider belongs to agent-tools.
+
 ## Open questions
 
-1. friend's owner agrees on the home: a repo of its own in the friend
-   family (proposed), or a directory inside friend. friend is GTK4 and
-   Python; foregrounder is Quickshell, so sharing a repo means two toolkits
-   in one.
-2. Whether the fallback light is built in Quickshell-free Qt, GTK, or the
-   ears-desktop app's toolkit (RFC 0004 open question 8).
-3. Who maintains the `say` provider: agent-tools (where `say` lives) or
-   foregrounder.
-4. How a provider that needs a camera view (sign language) fits a layer that
+1. The fallback light's toolkit: reuse the ears-desktop app's (RFC 0004
+   open question 8) rather than add a third. Low stakes.
+2. How a provider that needs a camera view (sign language) fits a layer that
    draws edges and captions; deferred until such a provider exists.
