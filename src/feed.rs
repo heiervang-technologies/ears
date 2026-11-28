@@ -19,7 +19,7 @@
 //! `none`.
 //!
 //! Like `ears-overlay feed`, it only reads files ears writes, and it ends
-//! when stdout closes.
+//! when stdout closes or its parent (the reader) goes.
 
 use serde_json::{json, Map, Value};
 use std::io::{self, BufRead, BufReader, Write};
@@ -315,8 +315,15 @@ pub fn run(state_dir: &Path, once: bool, out: &mut impl Write) -> io::Result<()>
     let mut look_now = current();
     let mut checked = Instant::now();
     let mut sent = Instant::now();
+    // A reader that died without closing our stdout for writing (it ran us
+    // in a session of its own, or was killed) would leave us polling until
+    // the next change hits EPIPE: end with the parent instead.
+    let parent = nix::unistd::getppid();
     loop {
         if checked.elapsed() >= CHECK_EVERY {
+            if nix::unistd::getppid() != parent {
+                return Ok(());
+            }
             look_now = current();
             checked = Instant::now();
         }
