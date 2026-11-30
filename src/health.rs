@@ -216,6 +216,11 @@ pub struct HealthSnapshot {
     pub mic_warning: Option<&'static str>,
     /// Transcription server reachability.
     pub asr: AsrHealth,
+    /// Input level for displays, 0..1 above the room's noise floor
+    /// ([`crate::level`]); also streamed on `level.sock`.
+    pub level: f32,
+    #[serde(skip)]
+    level_meter: crate::level::LevelMeter,
     #[serde(skip)]
     levels: MicLevels,
     #[serde(skip)]
@@ -491,6 +496,7 @@ impl PipelineHealth {
             s.captured_samples += samples.len() as u64;
             s.rms = rms;
             s.peak = peak;
+            s.level = s.level_meter.observe(rms);
         });
     }
 
@@ -675,6 +681,7 @@ pub struct HealthMonitor {
     health: PipelineHealth,
     stop: mpsc::Sender<()>,
     worker: Option<thread::JoinHandle<()>>,
+    _level: Option<crate::level::LevelServer>,
     _owner_lock: crate::lock::FileLock,
 }
 
@@ -755,6 +762,8 @@ impl HealthMonitor {
             clipped_samples: 0,
             mic_warning: None,
             asr: AsrTrack::default().report(),
+            level: 0.0,
+            level_meter: crate::level::LevelMeter::default(),
             levels: MicLevels::default(),
             asr_track: AsrTrack::default(),
         })));
@@ -809,10 +818,17 @@ impl HealthMonitor {
                 if done { break; }
             }
         })?;
+        // Displays read the level here instead of opening the mic. A socket
+        // that cannot be made costs the displays their wave, not the VAD.
+        let leveled = health.clone();
+        let level = crate::level::LevelServer::start(state_dir, move || leveled.snapshot().level)
+            .map_err(|e| tracing::warn!("No level socket for displays: {e}"))
+            .ok();
         Ok(Self {
             health,
             stop,
             worker: Some(worker),
+            _level: level,
             _owner_lock: owner_lock,
         })
     }

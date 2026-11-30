@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `ears feed`: what ears is doing as JSON lines for displays, in
+  foregrounder's feed contract version 1 (ears RFC 0005): mode, route, mic
+  level, faults, subtitles, decisions, chant. It sends no colours and never
+  opens the mic. The desktop VAD publishes its input level on
+  `level.sock` in the state dir, and in `vad-health.json` as `level`.
 - `extensions/overlay`: the ears light and subtitles (a Quickshell scene fed
   by `ears-overlay`, moved here from HAIos), with a user unit. `install.sh
   --overlay` installs it, and Quickshell where pacman has it. On Wayland it

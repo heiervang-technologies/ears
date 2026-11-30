@@ -93,6 +93,15 @@ async fn main() -> Result<()> {
         std::process::exit(report.exit_code);
     }
 
+    if let Some(Commands::Feed { once }) = &cli.command {
+        let mut out = std::io::stdout().lock();
+        match ears::feed::run(&Config::state_dir_path()?, *once, &mut out) {
+            Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => return Ok(()),
+            other => other?,
+        }
+        return Ok(());
+    }
+
     // Load config with profile
     let config = Config::load_profile_or_defaults(cli.profile.as_deref())?;
 
@@ -238,6 +247,7 @@ async fn main() -> Result<()> {
         }
         Some(Commands::Prompt { .. }) => unreachable!("handled before config load"),
         Some(Commands::Health { .. }) => unreachable!("handled before config load"),
+        Some(Commands::Feed { .. }) => unreachable!("handled before config load"),
         Some(Commands::AutoEnter) => {
             handle_auto_enter().await?;
         }

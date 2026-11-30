@@ -159,6 +159,15 @@ pub enum Commands {
         json: bool,
     },
 
+    /// What ears is doing, as JSON lines for displays (foregrounder's feed
+    /// contract, version 1): mode, route, mic level, faults, subtitles,
+    /// decisions. Reads only what ears publishes; never opens the mic
+    Feed {
+        /// Print the current state line and exit
+        #[arg(long)]
+        once: bool,
+    },
+
     /// Run the Silero VAD over a 16 kHz 16-bit WAV and print where speech is:
     /// no microphone, no server, no sound. For checking a build on a new machine.
     VadFile {
