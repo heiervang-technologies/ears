@@ -966,7 +966,10 @@ impl VoiceCommands {
 
 /// Words after which a closing "over" belongs to the sentence: "it's over",
 /// "start over", "hand it over" is not among them (a thing handed over is
-/// usually the message).
+/// usually the message). Not "over" itself: "over and over, over" ends on
+/// the command, and a sentence doesn't end on "over over". The verbs of
+/// saying are here because a sentence about the word ("between saying
+/// over") ends on it.
 const OVER_IN_SENTENCE: &[&str] = &[
     "s", "its", "thats", "whats", "is", "was", "were", "are", "be", "been", "being", "all", "game",
     "start", "started", "starting", "come", "came", "coming", "turn", "turned", "turning", "take",
@@ -974,9 +977,10 @@ const OVER_IN_SENTENCE: &[&str] = &[
     "roll", "rolled", "knock", "knocked", "hang", "hung", "half", "once", "twice", "again", "and",
     "or", "not", "sleep", "slept", "stay", "stayed", "stopping", "won", "win", "bend", "lean",
     "tip", "tipped", "spill", "boil", "boiled", "flip", "flipped", "cross", "crossed", "climb",
-    "climbed", "jump", "jumped", "fly", "flew", "far", "way", "over", "left", "get", "got",
-    "getting", "read", "watch", "watched", "mull", "talk", "talked", "pore", "gloss", "glossed",
-    "run", "ran", "go", "went", "going", "do", "did", "redo", "chew", "puzzle",
+    "climbed", "jump", "jumped", "fly", "flew", "far", "way", "left", "get", "got", "getting",
+    "read", "watch", "watched", "mull", "talk", "talked", "pore", "gloss", "glossed", "run", "ran",
+    "go", "went", "going", "do", "did", "redo", "chew", "puzzle", "say", "says", "said", "saying",
+    "word",
 ];
 
 /// Words after which a closing "enter" belongs to the sentence ("you can
@@ -1027,7 +1031,11 @@ impl VoiceCommands {
                 return Some((text.join(" "), Command::Literal(String::new())));
             }
             let last = phrase[n - 1].as_str();
-            if n == 1 && last == "over" && OVER_IN_SENTENCE.contains(&before) {
+            // "... or not, over" closes a question: "not" there is not
+            // "it's not over".
+            let or_not =
+                before == "not" && cut >= 2 && said[cut - 2].rsplit(' ').next() == Some("or");
+            if n == 1 && last == "over" && OVER_IN_SENTENCE.contains(&before) && !or_not {
                 return None;
             }
             if n == 1 && last == "enter" {
@@ -1560,6 +1568,21 @@ mod tests {
         assert_eq!(tail("it's over"), None);
         assert_eq!(tail("let's start over"), None);
         assert_eq!(tail("you can enter"), None);
+        assert_eq!(tail("between saying over"), None);
+        assert_eq!(tail("it's not over"), None);
+        // Heard on the desktop 2026-11-30: both were meant to send.
+        assert_eq!(
+            tail("check if it has already been sorted out or not over"),
+            Some((
+                "check if it has already been sorted out or not".into(),
+                Command::Enter
+            ))
+        );
+        assert_eq!(
+            tail("between saying over and over over"),
+            Some(("between saying over and over".into(), Command::Enter))
+        );
+        assert_eq!(tail("between saying over and over"), None);
         // The whole utterance is `parse`'s, not a tail.
         assert_eq!(tail("over"), None);
         assert_eq!(tail("over and out"), None);
