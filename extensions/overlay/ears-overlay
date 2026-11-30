@@ -76,6 +76,7 @@ whether or not audio arrives.
 
 from __future__ import annotations
 
+import traceback
 import colorsys
 import json
 import math
@@ -744,6 +745,10 @@ def record_voice() -> subprocess.Popen:
     return subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
 
 
+VOICE_RETRY_S = 1.0       # first pause after a voice-feed error
+VOICE_RETRY_MAX_S = 30.0  # longest pause while it keeps failing
+
+
 class Voice:
     """The top edge's feed, on its own thread beside the mic loop (it lives
     while ears is off too): {"voice": {who, tone, text}} when the speaker or
@@ -762,10 +767,24 @@ class Voice:
         stop_recorder(rec)
 
     def run(self) -> None:
+        # Anything other than "the scene went away" must not end this thread
+        # silently: the mic loop would carry on and the top edge would stay
+        # dark for good (ears#302 review). Log it, close the monitor, and come
+        # back after a pause that grows while the error repeats.
+        pause = VOICE_RETRY_S
         try:
-            self._run()
-        except (BrokenPipeError, ValueError):  # the scene went away
-            pass
+            while True:
+                try:
+                    self._run()
+                    break  # the scene's parent is gone
+                except (BrokenPipeError, ValueError):  # the scene went away
+                    break
+                except Exception:  # noqa: BLE001 — the point is to survive anything
+                    traceback.print_exc(file=sys.stderr)
+                    print(f"ears-overlay: voice feed error; retrying in {pause:g}s", file=sys.stderr)
+                    self.close()
+                    time.sleep(pause)
+                    pause = min(pause * 2, VOICE_RETRY_MAX_S)
         finally:
             self.close()
         # End the whole feed, so the mic loop unwinds and reaps its recorder.
