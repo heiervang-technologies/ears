@@ -164,4 +164,25 @@ grep -q 'namespace: "ears-voice"' "$OVERLAY" && grep -q 'ExclusionMode.Normal' "
 [[ $(grep -c 'root.wave(' "$OVERLAY") -eq 2 ]] && ok "both edges draw the one wave()" \
   || bad "the edges do not share wave()"
 
+# Voice.run survives an unexpected error: it logs it and runs again, instead of
+# the thread dying while the mic loop carries on (ears#302 review).
+got="$(python3 - "$OVERLAY" 2>"$tmp/voice-err.log" <<'PYT'
+import importlib.machinery as m, importlib.util as u, sys
+loader = m.SourceFileLoader("ears_overlay", sys.argv[1])
+mod = u.module_from_spec(u.spec_from_loader("ears_overlay", loader)); loader.exec_module(mod)
+mod.VOICE_RETRY_S = 0.01
+mod.os.kill = lambda *a: None  # don't end this test process
+calls = []
+def flaky(self):
+    calls.append(1)
+    if len(calls) == 1:
+        raise RuntimeError("boom")
+v = mod.Voice(); mod.Voice._run = flaky; v.run()
+print(len(calls))
+PYT
+)"
+is "$got" "2" "an unexpected voice-feed error is retried, not fatal"
+grep -q "voice feed error; retrying" "$tmp/voice-err.log" && grep -q "RuntimeError: boom" "$tmp/voice-err.log" \
+  && ok "and the error is logged with its traceback" || bad "the voice-feed error was not logged"
+
 [[ $FAILED -eq 0 ]] && echo "all ok" || { echo "$FAILED failed"; exit 1; }
