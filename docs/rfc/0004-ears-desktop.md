@@ -38,6 +38,10 @@ companion to **`ears-wm`** (it talks to the window manager) and keeping
 **ears-desktop** for the bundle. The overlay keeps its user-facing name,
 **the light**; `ears-overlay` stays the binary on Linux.
 
+Amended by RFC 0005: on layer-shell desktops the light is drawn by
+**foregrounder**, a package of its own in the friend family, and
+`ears-overlay` becomes an alias for one release.
+
 ## Goals and non-goals
 
 Goals:
