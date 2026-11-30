@@ -22,6 +22,40 @@ Yellow (the talking stick), green (an answered agent call) and the
 push-to-talk colour come from HAIos tools. Without them those states
 never show.
 
+## The top edge: the machine's voice (opt-in)
+
+Your voice rises from the floor, the machine's comes down from the ceiling.
+While an agent speaks through agent-tools' `say`, a liquid wave in that
+agent's colour hangs from the top of every screen, under the bar, and swells
+with what the speakers play. Who speaks and the line itself hang just below
+it. Nothing is drawn, and nothing is opened, while nobody speaks.
+
+```bash
+ears-overlay voice on     # or: touch ~/.config/ears/overlay-voice
+ears-overlay voice off
+ears-overlay voice        # which is on
+```
+
+It is checked live: no restart. `~/.config/hai-os/ears-led-voice`, the
+switch of the HAIos prototype (hai-os#726), is accepted too. On HAIos it is
+the alternative to subwoof: `voice on` stops subwoof, `voice off` starts it
+again (unless `~/.config/hai-os/no-subwoof`), and while subwoof runs the top
+edge stays dark, so agent speech is never shown twice.
+
+- **Who speaks:** say's talking flag,
+  `~/.local/share/agent-tools/talking/<agent>.json` = `{"started", "pid"}`,
+  live only while it is under 120 s old and its pid lives. The newest speaker
+  wins. The line comes from say's log, `/tmp/live-subs-say.jsonl`.
+- **The wave:** the default sink's monitor (`pw-record` with
+  `stream.capture.sink = true`), opened only while a flag is live, so music
+  or a video never moves it, and never a microphone. The monitor runs ahead
+  of Bluetooth speakers; `EARS_OVERLAY_VOICE_LAG` (seconds, default 0.25;
+  `HAIOS_EARS_VOICE_LAG` is accepted too) keeps the wave in step.
+- **The colour:** steady per agent (a hash of its name), never the reds that
+  mean a fault.
+
+Without agent-tools' `say` there is never a flag, and the top edge stays dark.
+
 ## Requirements
 
 - [Quickshell](https://quickshell.org) (`qs`). On Arch it's `pacman -S quickshell`.
@@ -74,7 +108,16 @@ overlay never opens a microphone that ears has closed. Mode changes also go
 to `$XDG_RUNTIME_DIR/ears/led.json` for other consumers, such as a
 desktop shader that follows the ears colour.
 
+The top edge's feed runs on its own thread beside the mic loop and sends
+`{"voice": …}` lines; every feed line goes through one lock, so lines never
+interleave.
+
 Tests and debugging can redirect inputs with environment variables:
 `EARS_OVERLAY_RUN`, `EARS_OVERLAY_PROC`, `EARS_OVERLAY_CONFIG`,
 `EARS_OVERLAY_BOOT_ID` and `EARS_OVERLAY_RECORDER` (a stand-in recorder
-command).
+command); for the top edge `EARS_OVERLAY_TALKING`, `EARS_OVERLAY_SAY_LOG`,
+`EARS_OVERLAY_VOICE_RECORDER` (a stand-in monitor) and `EARS_OVERLAY_VOICE`
+(`1` or `0` overrides the opt-in).
+
+`extensions/overlay/test-ears-overlay.sh` runs the feed against such stand-ins
+(no ears, Quickshell or PipeWire needed).

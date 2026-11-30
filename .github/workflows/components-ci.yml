@@ -22,6 +22,14 @@ jobs:
       - name: Test protocol, sessions and engine integration
         run: python -m pytest vllm-plugin/tests -q
 
+  overlay:
+    name: Overlay feed tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test ears-overlay's feed against stand-ins
+        run: extensions/overlay/test-ears-overlay.sh
+
   addon:
     name: fcitx5 addon build
     runs-on: ubuntu-latest

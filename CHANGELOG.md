@@ -26,9 +26,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - overlay: command mode pulses a dim violet while its embeddings load, and
   a missing configured mic (ears on a fallback one) shows as a warning rim.
   Ported from HAIos (hai-os#753).
+- overlay: the top edge, the machine's voice (opt-in, `ears-overlay voice
+  on`). While an agent speaks through agent-tools' `say`, a wave in that
+  agent's colour hangs from the top of every screen, under the bar, driven
+  by the default sink's monitor, with who speaks and the line below it.
+  Ported from the HAIos prototype (hai-os#726).
+- overlay: `extensions/overlay/test-ears-overlay.sh`, hermetic feed tests,
+  run in CI.
 
 ### Fixed
 
+- overlay: the feed ends when its scene does. Stopping `qs` left an idle
+  feed running until its next write.
 - overlay: `ears-overlay run` stops a scene `start` left detached, so
   autostart and the user unit no longer draw two lights.
 
