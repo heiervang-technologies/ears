@@ -32,6 +32,16 @@ with room for your own answer (--other) shows it in place of that line.
 With a timeout (a quick time event) a bar under them drains from left
 to right over exactly that time.
 
+The top edge, opt-in (`ears-overlay voice on`, off again with `voice off`):
+the machine's voice, the mirror of the mic. While an agent speaks through
+`say` (its talking flag is live), a wave in that agent's own colour hangs
+from the top of every screen, under the bar, and swells with what the
+speakers play: the default sink's monitor, opened only while someone speaks,
+so music never moves it and no mic is touched. Who speaks and what hang just
+below it. Your voice rises from the floor, the machine's comes down from the
+ceiling. It is the alternative to HAIos's subwoof: `voice on` stops subwoof,
+`voice off` starts it again, and while subwoof runs the top edge stays dark.
+
 Every feed line carries "tone", the colour the line is drawn in. Mode
 changes (no level) also go to $XDG_RUNTIME_DIR/ears/led.json for other
 consumers, e.g. a desktop shader following the ears colour.
@@ -66,6 +76,7 @@ whether or not audio arrives.
 
 from __future__ import annotations
 
+import colorsys
 import json
 import math
 import os
@@ -76,6 +87,7 @@ import subprocess
 import sys
 import re
 import select
+import threading
 import time
 
 try:
@@ -395,6 +407,17 @@ def publish(line: dict) -> None:
         pass
 
 
+_out_lock = threading.Lock()
+
+
+def out(obj: dict) -> None:
+    """One feed line. The top edge's thread writes too, so every line goes
+    through here and two never interleave."""
+    with _out_lock:
+        sys.stdout.write(json.dumps(obj) + "\n")
+        sys.stdout.flush()
+
+
 def emit(s: str, level: float = 0.0, where: str = "cursor",
          fault: str | None = None, warn: str | None = None,
          loading: bool = False) -> None:
@@ -402,7 +425,7 @@ def emit(s: str, level: float = 0.0, where: str = "cursor",
     line = {"state": s, "route": where, "level": round(level, 3),
             "fault": fault, "warn": warn, "loading": loading,
             "cc": captioned(s, where), "tone": tone(s, where, fault, loading)}
-    print(json.dumps(line), flush=True)
+    out(line)
     publish(line)
 
 
@@ -428,7 +451,7 @@ class Subtitle:
                     line = json.load(f)
             except (OSError, ValueError):
                 return
-        print(json.dumps({"subtitle": line}), flush=True)
+        out({"subtitle": line})
 
 
 class Vision:
@@ -450,7 +473,7 @@ class Vision:
         self.seen = key
         if v is not None:
             v["stamp"] = stamp
-        print(json.dumps({"vision": v}), flush=True)
+        out({"vision": v})
 
 
 class Chant:
@@ -481,7 +504,7 @@ class Chant:
                         line = json.load(f)
                 except (OSError, ValueError):
                     return
-        print(json.dumps({"chant": line}), flush=True)
+        out({"chant": line})
 
 
 class Decision:
@@ -503,7 +526,7 @@ class Decision:
             self.heard = stamp
             try:
                 with open(self.last) as f:
-                    print(json.dumps({"decided": json.load(f)}), flush=True)
+                    out({"decided": json.load(f)})
             except (OSError, ValueError):
                 pass
         d = decision()
@@ -511,7 +534,7 @@ class Decision:
         if key == self.seen:
             return
         self.seen = key
-        print(json.dumps({"decision": d}), flush=True)
+        out({"decision": d})
 
 
 _HAS_RAW: bool | None = None
@@ -570,6 +593,241 @@ def stop_recorder(rec: subprocess.Popen | None) -> None:
         pass
 
 
+# The top edge: the machine's voice, the mirror of the mic at the bottom.
+# While an agent speaks through `say`, a wave in that agent's colour hangs
+# from the top of every screen and swells with what the speakers play.
+VOICE_OPT_IN = os.path.expanduser("~/.config/ears/overlay-voice")
+# HAIos's switch from the prototype (hai-os#726): still accepted, so a box
+# that opted in there stays opted in here.
+VOICE_OPT_IN_ALIAS = os.path.expanduser("~/.config/hai-os/ears-led-voice")
+TALKING_DIR = os.environ.get("EARS_OVERLAY_TALKING",
+                             os.path.expanduser("~/.local/share/agent-tools/talking"))
+SAY_LOG = os.environ.get("EARS_OVERLAY_SAY_LOG", "/tmp/live-subs-say.jsonl")
+TALKING_MAX_AGE_S = 120  # the talking-flag contract: older flags are dead
+VOICE_CHECK_S = 0.25
+VOICE_FLOOR_DB = -60.0
+VOICE_RESTART_S = 1.0    # a monitor recorder that ended is restarted after this
+SUBWOOF_PIDFILE = os.path.join(RUNTIME, "subwoof.pid")
+
+
+def voice_lag() -> float:
+    """Seconds the wave waits behind the sink monitor, which runs ahead of
+    what the speaker plays (Bluetooth: 150 to 400 ms). Default 0.25."""
+    for key in ("EARS_OVERLAY_VOICE_LAG", "HAIOS_EARS_VOICE_LAG"):
+        try:
+            return max(0.0, min(2.0, float(os.environ[key])))
+        except (KeyError, ValueError):
+            continue
+    return 0.25
+
+
+def subwoof_running() -> bool:
+    """HAIos's subwoof (the other way to show agent speech) is up."""
+    try:
+        with open(SUBWOOF_PIDFILE) as f:
+            os.kill(int(f.read().split()[0]), 0)
+        return True
+    except (OSError, ValueError, IndexError):
+        return False
+
+
+def voice_opted_in() -> bool:
+    """Checked live, so switching needs no restart. EARS_OVERLAY_VOICE=1|0
+    overrides the files (tests, debugging)."""
+    forced = os.environ.get("EARS_OVERLAY_VOICE")
+    if forced in ("0", "1"):
+        return forced == "1"
+    return os.path.exists(VOICE_OPT_IN) or os.path.exists(VOICE_OPT_IN_ALIAS)
+
+
+def voice_wanted() -> bool:
+    """Opted in, and subwoof is not showing agent speech already."""
+    return voice_opted_in() and not subwoof_running()
+
+
+def talking_flag(now: float | None = None) -> tuple[str, float] | None:
+    """(agent, started) of the `say` playing now, the newest if several.
+
+    say's talking flag (talking/<agent>.json = {"started", "pid"}) counts only
+    while it is young and its pid lives, so a say that crashed never leaves
+    the top edge lit."""
+    now = time.time() if now is None else now
+    best: tuple[float, str] | None = None
+    try:
+        names = os.listdir(TALKING_DIR)
+    except OSError:
+        return None
+    for name in names:
+        if not name.endswith(".json"):  # say's own temp files end .tmp.<pid>
+            continue
+        try:
+            with open(os.path.join(TALKING_DIR, name)) as f:
+                d = json.load(f)
+            started, pid = float(d["started"]), int(d["pid"])
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        if now - started > TALKING_MAX_AGE_S:
+            continue
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            continue
+        except PermissionError:
+            pass  # alive, someone else's
+        if best is None or started > best[0]:
+            best = (started, name[:-5])
+    return (best[1], best[0]) if best else None
+
+
+def said(since: float) -> str:
+    """The newest line in say's log (live-subs contract), unless it was
+    written before this speaker began (a previous say)."""
+    try:
+        if os.path.getmtime(SAY_LOG) < time.time() - TALKING_MAX_AGE_S:
+            return ""
+        with open(SAY_LOG, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            f.seek(max(0, f.tell() - 8192))
+            lines = f.read().decode(errors="replace").splitlines()
+    except OSError:
+        return ""
+    for line in reversed(lines):
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(d, dict):
+            continue
+        stamp = d.get("time")
+        if isinstance(stamp, (int, float)) and stamp < since - 2:
+            return ""
+        return str(d.get("text") or "")
+    return ""
+
+
+def speaker() -> dict | None:
+    """Who speaks now and what: {"who", "started", "text"}, or None.
+
+    The one place the top edge learns about agent speech. Today that is say's
+    talking flag plus its log; say logs the line at playback start, after it
+    raises the flag, so the line is read afresh on every check. When the
+    speaking record of RFC-HANDS-FREE H2 lands on the state bus (who, line,
+    started_at; written by say or a HAIos shim, and by holocall's talk phase)
+    this function becomes a read of that record and nothing else changes."""
+    flag = talking_flag()
+    if flag is None:
+        return None
+    who, started = flag
+    return {"who": who, "started": started, "text": said(started)}
+
+
+def voice_tone(who: str) -> str:
+    """A steady colour per agent, never in the reds that mean a fault."""
+    h = 0
+    for c in who:
+        h = (h * 31 + ord(c)) & 0xFFFFFFFF
+    hue = (40 + h % 280) / 360  # 40..320 degrees
+    r, g, b = colorsys.hls_to_rgb(hue, 0.72, 0.75)
+    return "#%02x%02x%02x" % (round(r * 255), round(g * 255), round(b * 255))
+
+
+def record_voice() -> subprocess.Popen:
+    """Capture the default sink's monitor: what the speakers play, never a mic."""
+    override = os.environ.get("EARS_OVERLAY_VOICE_RECORDER")
+    if override:  # tests: a stand-in monitor
+        return subprocess.Popen(["/bin/sh", "-c", override], stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL)
+    cmd = ["pw-record", "--rate", str(RATE), "--channels", "1", "--format", "s16",
+           "-P", "{ stream.capture.sink = true node.dont-reconnect = true }", "-"]
+    if pw_record_has_raw():
+        cmd.insert(-1, "--raw")
+    return subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+
+
+class Voice:
+    """The top edge's feed, on its own thread beside the mic loop (it lives
+    while ears is off too): {"voice": {who, tone, text}} when the speaker or
+    the line changes, {"voice": {who, tone, level}} while they speak.
+
+    The monitor is opened only while someone speaks, so music or a video
+    never moves the top edge, and nothing is opened while nobody does."""
+
+    def __init__(self) -> None:
+        self.rec: subprocess.Popen | None = None
+        self.shown: tuple | None = None
+        self.parent = os.getppid()
+
+    def close(self) -> None:
+        rec, self.rec = self.rec, None
+        stop_recorder(rec)
+
+    def run(self) -> None:
+        try:
+            self._run()
+        except (BrokenPipeError, ValueError):  # the scene went away
+            pass
+        finally:
+            self.close()
+        # End the whole feed, so the mic loop unwinds and reaps its recorder.
+        os.kill(os.getpid(), signal.SIGTERM)
+
+    def _run(self) -> None:
+        buf = b""
+        lag: list[tuple[float, float]] = []
+        delay = voice_lag()
+        checked = start_at = 0.0
+        who, tone_ = "", ""
+        while True:
+            now = time.monotonic()
+            if now - checked >= VOICE_CHECK_S:
+                checked = now
+                if os.getppid() != self.parent:
+                    # The scene ended without a word (qs does not stop its
+                    # Process children); an idle feed would never notice.
+                    return
+                sp = speaker() if voice_wanted() else None
+                who = sp["who"] if sp else ""
+                tone_ = voice_tone(who) if who else ""
+                key = (who, sp["text"]) if sp else None
+                if key != self.shown:
+                    self.shown = key
+                    out({"voice": {"who": who, "tone": tone_,
+                                   "text": sp["text"] if sp else ""}})
+                if not who and self.rec is not None:
+                    self.close()
+                    buf, lag = b"", []
+                elif who and self.rec is None and now >= start_at:
+                    try:
+                        self.rec = record_voice()
+                        os.set_blocking(self.rec.stdout.fileno(), False)
+                    except OSError:  # no pw-record: the wave stays still
+                        self.rec, start_at = None, now + 10
+                    buf = b""
+            if self.rec is None:
+                time.sleep(VOICE_CHECK_S)
+                continue
+            ready, _, _ = select.select([self.rec.stdout], [], [], 0.05)
+            if ready:
+                try:
+                    data = os.read(self.rec.stdout.fileno(), 65536)
+                except BlockingIOError:
+                    data = b""
+                if not data and self.rec.poll() is not None:  # it ended
+                    self.close()
+                    buf, start_at = b"", now + VOICE_RESTART_S
+                    continue
+                buf += data
+            while len(buf) >= CHUNK * 2:
+                chunk, buf = buf[:CHUNK * 2], buf[CHUNK * 2:]
+                samples = struct.unpack(f"<{CHUNK}h", chunk)
+                rms = math.sqrt(sum(x * x for x in samples) / CHUNK) / 32768
+                db = 20 * math.log10(rms) if rms > 0 else -120.0
+                lag.append((now + delay, min(1.0, max(0.0, (db - VOICE_FLOOR_DB) / 30))))
+            while lag and lag[0][0] <= now:
+                _, level = lag.pop(0)
+                out({"voice": {"who": who, "tone": tone_, "level": round(level, 3)}})
+
+
 def cmd_feed(once: bool) -> int:
     def look() -> tuple[str, str, str | None, str | None, bool]:
         s = state()
@@ -589,6 +847,8 @@ def cmd_feed(once: bool) -> int:
     # Ended by the scene (SIGTERM/SIGHUP): unwind, so the recorder is reaped.
     for sig in (signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, lambda *_: sys.exit(0))
+    voice = Voice()
+    threading.Thread(target=voice.run, name="voice", daemon=True).start()
     rec: subprocess.Popen | None = None
     rec_device: str | None = None
     buf = b""
@@ -675,6 +935,7 @@ def cmd_feed(once: bool) -> int:
                 backoff = min(backoff * 2, RECORDER_BACKOFF_MAX_S)
     finally:
         stop_recorder(rec)
+        voice.close()
 
 
 def scene_path() -> str:
@@ -729,11 +990,43 @@ def cmd_stop() -> int:
     return 0
 
 
+def voice_status() -> str:
+    if not voice_opted_in():
+        return "off"
+    return "on, dark while subwoof runs" if subwoof_running() else "on"
+
+
 def cmd_check() -> int:
     ok, why = wanted()
     print(f"{'wanted' if ok else 'not wanted'}: {why}; vad: {state()}; "
-          f"scene: {'running' if running() else 'not running'}")
+          f"scene: {'running' if running() else 'not running'}; top edge: {voice_status()}")
     return 0 if ok else 1
+
+
+def cmd_voice(arg: str) -> int:
+    """The top edge, or HAIos's subwoof: switching one on switches the other
+    off. Without subwoof installed this is only the opt-in."""
+    subwoof = shutil.which("subwoof")
+    if arg == "on":
+        os.makedirs(os.path.dirname(VOICE_OPT_IN), exist_ok=True)
+        open(VOICE_OPT_IN, "a").close()
+        if subwoof and subwoof_running():
+            subprocess.run([subwoof, "stop"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    elif arg == "off":
+        for path in (VOICE_OPT_IN, VOICE_OPT_IN_ALIAS):
+            try:
+                os.remove(path)
+            except FileNotFoundError:
+                pass
+        no_subwoof = os.path.expanduser("~/.config/hai-os/no-subwoof")
+        if subwoof and not os.path.exists(no_subwoof) and not subwoof_running():
+            subprocess.Popen([subwoof, "start"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, start_new_session=True)
+    elif arg:
+        print("usage: ears-overlay voice [on|off]", file=sys.stderr)
+        return 2
+    print(f"top edge: {voice_status()}; subwoof: {'running' if subwoof_running() else 'not running'}")
+    return 0
 
 
 def main(argv: list[str]) -> int:
@@ -743,10 +1036,12 @@ def main(argv: list[str]) -> int:
             return cmd_feed("--once" in argv)
         except (BrokenPipeError, KeyboardInterrupt):
             return 0
+    if cmd == "voice":
+        return cmd_voice(argv[1] if len(argv) > 1 else "")
     if cmd in ("start", "stop", "check", "run"):
         return {"start": cmd_start, "stop": cmd_stop, "check": cmd_check, "run": cmd_run}[cmd]()
     print(__doc__.split("\n\n")[0])
-    print("usage: ears-overlay start|stop|check|run|feed [--once]", file=sys.stderr)
+    print("usage: ears-overlay start|stop|check|run|feed [--once]|voice [on|off]", file=sys.stderr)
     return 2
 
 
@@ -808,6 +1103,49 @@ ShellRoot {
     property bool cc: false
     signal commandHeard()
 
+    // The top edge: the machine's voice, the mirror of the mic below.
+    // voiceWho is the agent whose `say` plays now ("" while nobody speaks).
+    property string voiceWho: ""
+    property color voiceTone: "#e8eef5"
+    property string voiceText: ""
+    property real voiceLevel: 0
+    property real voiceSwell: 0
+    property real voiceClock: 0
+    readonly property bool speaking: voiceWho !== ""
+    // Runs only while an agent speaks or its wave is still settling.
+    Timer {
+        interval: 33
+        repeat: true
+        running: root.speaking || root.voiceSwell > 0
+        onTriggered: {
+            const target = root.speaking ? root.voiceLevel : 0;
+            root.voiceSwell += (target - root.voiceSwell) * (target > root.voiceSwell ? 0.5 : 0.15);
+            if (root.voiceSwell < 0.02 && target === 0)
+                root.voiceSwell = 0;
+            root.voiceClock += 0.033 * (1 + 2 * root.voiceSwell);
+        }
+    }
+
+    // One wave of a liquid surface along an edge, for both edges: the bottom
+    // one rises from the floor, the top one (down) hangs from the ceiling.
+    // Sums of slow sines at different speeds, so it never repeats, swelling
+    // in places that drift along the edge.
+    function wave(w, h, layer, swell, t, base, down) {
+        const amp = swell * (h - 8) * [1.0, 0.75, 0.5][layer];
+        const y = d => down ? d : h - d;
+        const pts = [Qt.point(0, y(0))];
+        const n = 48;
+        for (let i = 0; i <= n; i++) {
+            const x = w * i / n, u = i / n;
+            const swellAt = 0.55 + 0.45 * Math.sin(u * 5.1 + t * (0.7 + 0.2 * layer) + layer * 2.1);
+            const crest = 0.5 + 0.5 * (0.6 * Math.sin(u * (17 + 6 * layer) - t * (2.3 + layer))
+                                      + 0.4 * Math.sin(u * (31 - 5 * layer) + t * (1.7 + 0.6 * layer)));
+            pts.push(Qt.point(x, y(base + amp * swellAt * crest)));
+        }
+        pts.push(Qt.point(w, y(0)));
+        return pts;
+    }
+
     // From the feed (tone() there is the one palette); a fault the scene
     // finds itself (a stale feed) still turns it red.
     property color feedTone: "#6b7280"
@@ -825,6 +1163,14 @@ ShellRoot {
             onRead: line => {
                 try {
                     const d = JSON.parse(line);
+                    if (d.voice !== undefined) {
+                        root.voiceWho = d.voice.who || "";
+                        if (d.voice.tone) root.voiceTone = d.voice.tone;
+                        if (typeof d.voice.text === "string") root.voiceText = d.voice.text;
+                        root.voiceLevel = root.voiceWho !== "" && typeof d.voice.level === "number"
+                                          ? d.voice.level : root.voiceWho !== "" ? root.voiceLevel : 0;
+                        return;
+                    }
                     if (d.decision !== undefined) {
                         root.decision = d.decision;
                         return;
@@ -870,7 +1216,8 @@ ShellRoot {
             }
         }
         // The feed only ends if it crashes: start it again.
-        onRunningChanged: if (!running) restart.start()
+        // (A feed that ended says nothing more: nobody speaks until it is back.)
+        onRunningChanged: if (!running) { root.voiceWho = ""; restart.start(); }
     }
     Timer { id: restart; interval: 2000; onTriggered: feed.running = true }
     // A committed line stays a moment for reading, then fades.
@@ -939,23 +1286,9 @@ ShellRoot {
             mask: Region {}
 
             // One wave: the top of a liquid surface along the bottom edge.
-            // Sums of slow sines at different speeds, so it never repeats,
-            // swelling in places that drift along the edge.
             function surface(layer) {
-                const w = edge.width, h = edge.height, t = root.clock;
-                const amp = root.swell * (h - 8) * [1.0, 0.75, 0.5][layer];
-                const base = root.open ? 3 : 2;
-                const pts = [Qt.point(0, h)];
-                const n = 48;
-                for (let i = 0; i <= n; i++) {
-                    const x = w * i / n, u = i / n;
-                    const swellAt = 0.55 + 0.45 * Math.sin(u * 5.1 + t * (0.7 + 0.2 * layer) + layer * 2.1);
-                    const wave = 0.5 + 0.5 * (0.6 * Math.sin(u * (17 + 6 * layer) - t * (2.3 + layer))
-                                             + 0.4 * Math.sin(u * (31 - 5 * layer) + t * (1.7 + 0.6 * layer)));
-                    pts.push(Qt.point(x, h - base - amp * swellAt * wave));
-                }
-                pts.push(Qt.point(w, h));
-                return pts;
+                return root.wave(edge.width, edge.height, layer, root.swell, root.clock,
+                                 root.open ? 3 : 2, false);
             }
 
             Shape {
@@ -994,6 +1327,103 @@ ShellRoot {
                     }
                     PathPolyline { path: { root.clock; root.open; edge.width; return edge.surface(0); } }
                 }
+            }
+        }
+    }
+
+    // The top edge: while an agent speaks, a wave in its colour hangs from
+    // the top (under the bar: Normal exclusion keeps the bar's zone) and who
+    // speaks and what hangs just below it. Nothing is drawn while nobody does.
+    Variants {
+        model: Quickshell.screens
+        PanelWindow {
+            id: voiceEdge
+            required property var modelData
+            screen: modelData
+            anchors.top: true
+            anchors.left: true
+            anchors.right: true
+            implicitHeight: 140
+            color: "transparent"
+            exclusionMode: ExclusionMode.Normal
+            exclusiveZone: 0
+            WlrLayershell.layer: WlrLayer.Overlay
+            WlrLayershell.namespace: "ears-voice"
+            WlrLayershell.keyboardFocus: WlrKeyboardFocus.None
+            mask: Region {}
+            visible: root.speaking || root.voiceSwell > 0 || ceiling.opacity > 0
+
+            Item {
+                id: ceiling
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.top: parent.top
+                height: 64
+                opacity: root.speaking ? 1 : 0
+                Behavior on opacity { NumberAnimation { duration: 500; easing.type: Easing.OutCubic } }
+                function surface(layer) {
+                    return root.wave(width, height, layer, root.voiceSwell, root.voiceClock, 2, true);
+                }
+                Shape {
+                    anchors.fill: parent
+                    preferredRendererType: Shape.GeometryRenderer
+                    ShapePath {
+                        strokeWidth: 0
+                        strokeColor: "transparent"
+                        fillGradient: LinearGradient {
+                            x1: 0; y1: 0; x2: 0; y2: ceiling.height
+                            GradientStop { position: 0.0; color: Qt.alpha(root.voiceTone, 0.35) }
+                            GradientStop { position: 1.0; color: Qt.alpha(root.voiceTone, 0.10) }
+                        }
+                        PathPolyline { path: { root.voiceClock; ceiling.width; return ceiling.surface(2); } }
+                    }
+                    ShapePath {
+                        strokeWidth: 0
+                        strokeColor: "transparent"
+                        fillGradient: LinearGradient {
+                            x1: 0; y1: 0; x2: 0; y2: ceiling.height
+                            GradientStop { position: 0.0; color: Qt.alpha(root.voiceTone, 0.45) }
+                            GradientStop { position: 1.0; color: Qt.alpha(root.voiceTone, 0.15) }
+                        }
+                        PathPolyline { path: { root.voiceClock; ceiling.width; return ceiling.surface(1); } }
+                    }
+                    ShapePath {
+                        strokeWidth: 2
+                        strokeColor: Qt.alpha(root.voiceTone, 0.95)
+                        fillGradient: LinearGradient {
+                            x1: 0; y1: 0; x2: 0; y2: ceiling.height
+                            GradientStop { position: 0.0; color: Qt.alpha(root.voiceTone, 0.6) }
+                            GradientStop { position: 1.0; color: Qt.alpha(root.voiceTone, 0.25) }
+                        }
+                        PathPolyline { path: { root.voiceClock; ceiling.width; return ceiling.surface(0); } }
+                    }
+                }
+            }
+
+            // Who speaks, and what: the mirror of the subtitles above the mic.
+            Text {
+                anchors.horizontalCenter: parent.horizontalCenter
+                anchors.top: parent.top
+                // Sinks a few pixels as it appears, rises back as it fades.
+                anchors.topMargin: 60 + 6 * opacity
+                width: Math.min(implicitWidth, parent.width * 0.6)
+                horizontalAlignment: Text.AlignHCenter
+                wrapMode: Text.WordWrap
+                maximumLineCount: 2
+                elide: Text.ElideRight
+                textFormat: Text.StyledText
+                font.pixelSize: 22
+                color: root.voiceTone
+                style: Text.Raised
+                styleColor: Qt.rgba(0, 0, 0, 0.35)
+                opacity: root.speaking && root.voiceText !== "" ? 0.85 : 0
+                Behavior on opacity { NumberAnimation { duration: 600; easing.type: Easing.OutCubic } }
+                function esc(t) {
+                    return t.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+                }
+                text: "<font color='" + Qt.alpha(color, 0.6) + "'><small>"
+                      + esc(root.voiceWho.toUpperCase()) + "&#160;&#160;</small></font>"
+                      + esc(root.voiceText)
             }
         }
     }
