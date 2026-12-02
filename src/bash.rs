@@ -21,14 +21,68 @@ pub fn clean(text: &str) -> String {
 /// "tmux attach" is `ts` (dotfiles `bash/alias/tmux.sh`), which attaches to
 /// the only session or picks one when there are several.
 fn alias(command: &str) -> Option<&'static str> {
-    let words = command
-        .split(|c: char| c.is_whitespace() || c == '-')
-        .filter(|w| !w.is_empty())
-        .collect::<Vec<_>>();
-    match words.as_slice() {
-        ["tmux" | "teamux" | "timux", "attach" | "a"] | ["t", "mux", "attach" | "a"] => Some("ts"),
-        _ => None,
+    (tmux(command)? == "tmux attach").then_some("ts")
+}
+
+/// Shell text for plain dictation aimed at a shell prompt, if it needs any
+/// change: "tmax ls" is `tmux ls`, "t max attach" is `ts` ([`alias`]).
+/// None if the utterance does not start with a tmux.
+pub fn at_prompt(text: &str) -> Option<String> {
+    let command = tmux(text)?;
+    Some(alias(&command).map_or(command, str::to_string))
+}
+
+/// `text` with a leading "tmux" as the ASR tends to write it ("tmax",
+/// "t max", "team-x", "T M U X") spelled right, a trailing sentence period
+/// dropped, and "tmux a" as "tmux attach". None if it does not start so.
+fn tmux(text: &str) -> Option<String> {
+    const ONE: &[&str] = &[
+        "tmux", "tmax", "tmox", "tmucks", "teamux", "timux", "temux", "teamx", "teemux",
+    ];
+    const TWO: &[&str] = &[
+        "t mux", "t max", "t mox", "t mucks", "tee mux", "tee max", "tea mux", "tea max", "team x",
+        "team mux",
+    ];
+    const SPELLED: &[&str] = &["t m u x", "t m a x", "t e a m x"];
+    // The name may come hyphenated ("team-x", "tmux-attach"): the first
+    // word's hyphens part words; later words are arguments and keep theirs.
+    let mut words: Vec<&str> = text.split_whitespace().collect();
+    if !words.is_empty() {
+        let first = words.remove(0);
+        words.splice(0..0, first.split('-').filter(|w| !w.is_empty()));
     }
+    let key = |w: &str| {
+        w.trim_matches(|c: char| !c.is_alphanumeric())
+            .to_lowercase()
+    };
+    let name = (1..=words.len().min(5)).find(|&n| {
+        let said = words[..n]
+            .iter()
+            .map(|w| key(w))
+            .collect::<Vec<_>>()
+            .join(" ");
+        match n {
+            1 => ONE.contains(&said.as_str()),
+            2 => TWO.contains(&said.as_str()),
+            _ => SPELLED.contains(&said.as_str()),
+        }
+    })?;
+    words.drain(..name);
+    let mut rest = words.join(" ");
+    if rest.ends_with(['.', ',', '!', '?']) {
+        rest.pop();
+    }
+    let rest = rest.trim();
+    let rest = if rest.eq_ignore_ascii_case("a") || rest.eq_ignore_ascii_case("attach") {
+        "attach"
+    } else {
+        rest
+    };
+    Some(if rest.is_empty() {
+        "tmux".to_string()
+    } else {
+        format!("tmux {rest}")
+    })
 }
 
 fn spoken(text: &str) -> String {
@@ -127,7 +181,7 @@ fn continues_path(words: &[&str], i: usize) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{clean, clean_frozen};
+    use super::{at_prompt, clean, clean_frozen};
 
     #[test]
     fn plain_commands_pass_through() {
@@ -197,6 +251,27 @@ mod tests {
         assert_eq!(clean("tmux attach dash t work"), "tmux attach -t work");
         assert_eq!(clean("tmux ls"), "tmux ls");
         assert_eq!(clean_frozen("tmux attach", 5), ("ts".into(), 0));
+    }
+
+    #[test]
+    fn misheard_tmux_at_a_prompt() {
+        // 2026-12-02: "tmux attach" came through as "tmax attach".
+        assert_eq!(at_prompt("tmax attach").as_deref(), Some("ts"));
+        assert_eq!(at_prompt("Tmax attach.").as_deref(), Some("ts"));
+        assert_eq!(at_prompt("T max attach").as_deref(), Some("ts"));
+        assert_eq!(at_prompt("Team-X attach").as_deref(), Some("ts"));
+        assert_eq!(at_prompt("team x attach").as_deref(), Some("ts"));
+        assert_eq!(at_prompt("T M A X attach").as_deref(), Some("ts"));
+        assert_eq!(at_prompt("T-M-U-X attach").as_deref(), Some("ts"));
+        assert_eq!(at_prompt("tmax ls").as_deref(), Some("tmux ls"));
+        assert_eq!(
+            at_prompt("Tmax new -s work").as_deref(),
+            Some("tmux new -s work")
+        );
+        assert_eq!(at_prompt("tmux").as_deref(), Some("tmux"));
+        assert_eq!(at_prompt("team meeting at three"), None);
+        assert_eq!(at_prompt("t-shirt"), None);
+        assert_eq!(at_prompt("ls -la"), None);
     }
 
     #[test]

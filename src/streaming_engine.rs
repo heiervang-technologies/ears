@@ -1303,6 +1303,13 @@ impl StreamingEngine {
         // syntax, and the filters would mangle it (lowercase/strip punctuation).
         let transcript = if self.guided_grammar.is_some() {
             crate::bash::clean(&transcript)
+        } else if let Some(command) = crate::bash::at_prompt(&transcript)
+            .filter(|_| self.typing_mode != TypingMode::None && run_blocking(self.shell_probe))
+        {
+            // Plain dictation into a shell prompt (bash_terminal off): a
+            // misheard "tmux" is still tmux, "tmux attach" still `ts`.
+            info!("Shell prompt: {:?} as {:?}", transcript, command);
+            command
         } else {
             self.text_filters
                 .apply(&transcript, self.language.as_deref())
