@@ -291,10 +291,34 @@ fn edit_distance(a: &[char], b: &[char]) -> usize {
 }
 
 fn words(text: &str) -> Vec<String> {
-    text.split_whitespace()
-        .map(norm)
-        .filter(|w| !w.is_empty())
-        .collect()
+    spelled(
+        text.split_whitespace()
+            .map(norm)
+            .filter(|w| !w.is_empty())
+            .map(|w| (w, ()))
+            .collect(),
+    )
+    .into_iter()
+    .map(|(w, _)| w)
+    .collect()
+}
+
+/// Spelled-out letters as one word: "C I" and "CI" are both "ci", as are
+/// "P R" and "PR". `tag` rides along; a joined word keeps all of its parts'.
+fn spelled<T>(words: Vec<(String, T)>) -> Vec<(String, Vec<T>)> {
+    let letter = |w: &str| w.len() == 1 && w.chars().all(|c| c.is_alphabetic());
+    let mut out: Vec<(String, Vec<T>, bool)> = Vec::new();
+    for (w, tag) in words {
+        let is_letter = letter(&w);
+        match out.last_mut() {
+            Some((prev, tags, true)) if is_letter => {
+                prev.push_str(&w);
+                tags.push(tag);
+            }
+            _ => out.push((w, vec![tag], is_letter)),
+        }
+    }
+    out.into_iter().map(|(w, tags, _)| (w, tags)).collect()
 }
 
 /// How much of `heard` came from `said` lines (oldest first), as of `now`.
@@ -302,15 +326,22 @@ fn words(text: &str) -> Vec<String> {
 /// no flags to tell, estimate from the log's times).
 pub fn check(heard: &str, said: &[Said], now: f64, playing: Option<&[String]>) -> Echo {
     // Original tokens (kept as typed) and their compared forms.
-    let tokens: Vec<&str> = heard
-        .split_whitespace()
-        .filter(|t| !norm(t).is_empty())
-        .collect();
-    let h: Vec<String> = tokens.iter().map(|t| norm(t)).collect();
+    let (h, tokens): (Vec<String>, Vec<String>) = spelled(
+        heard
+            .split_whitespace()
+            .map(|t| (norm(t), t))
+            .filter(|(w, _)| !w.is_empty())
+            .collect(),
+    )
+    .into_iter()
+    .map(|(w, parts)| (w, parts.join(" ")))
+    .unzip();
     if h.is_empty() || said.is_empty() {
         return Echo::None;
     }
     let mut echo = vec![false; h.len()];
+    // Which line each echoed word came from, for the seam between two.
+    let mut from: Vec<Option<usize>> = vec![None; h.len()];
     for (k, line) in said.iter().enumerate() {
         let s = words(&line.text);
         if s.is_empty() {
@@ -336,7 +367,7 @@ pub fn check(heard: &str, said: &[Said], now: f64, playing: Option<&[String]>) -
         if h.len() < MIN_RUN {
             // Few words: only the very words, never "your hour" for "four hours".
             if playing && s.windows(h.len()).any(|w| w == &h[..]) {
-                echo.iter_mut().for_each(|e| *e = true);
+                mark(&mut echo, &mut from, 0..h.len(), k);
             }
             continue;
         }
@@ -376,9 +407,9 @@ pub fn check(heard: &str, said: &[Said], now: f64, playing: Option<&[String]>) -
                     end += 1 + more;
                     j += 1 + more;
                 }
-                echo[i..end].iter_mut().for_each(|e| *e = true);
+                mark(&mut echo, &mut from, i..end, k);
             } else if short >= MIN_RUN && playing {
-                echo[i..i + short].iter_mut().for_each(|e| *e = true);
+                mark(&mut echo, &mut from, i..i + short, k);
             }
         }
     }
@@ -386,6 +417,22 @@ pub fn check(heard: &str, said: &[Said], now: f64, playing: Option<&[String]>) -
     for i in 1..echo.len().saturating_sub(1) {
         if !echo[i] && echo[i - 1] && echo[i + 1] {
             echo[i] = true;
+        }
+    }
+    // Two voices at once: where one agent's line gives way to another's,
+    // the ASR blends them ("checking on" for "checking what"). Two words
+    // between echoes of two different lines are that seam.
+    for i in 1..echo.len().saturating_sub(2) {
+        if !echo[i]
+            && !echo[i + 1]
+            && echo[i - 1]
+            && echo[i + 2]
+            && from[i - 1].is_some()
+            && from[i + 2].is_some()
+            && from[i - 1] != from[i + 2]
+        {
+            echo[i] = true;
+            echo[i + 1] = true;
         }
     }
     let echoed = echo.iter().filter(|e| **e).count();
@@ -396,7 +443,7 @@ pub fn check(heard: &str, said: &[Said], now: f64, playing: Option<&[String]>) -
         .iter()
         .zip(&echo)
         .filter(|(_, e)| !**e)
-        .map(|(t, _)| *t)
+        .map(|(t, _)| t.as_str())
         .collect();
     // A word or two left around a long echo is more echo, misheard.
     if kept.is_empty() || (kept.len() < 3 && kept.len() * 4 < tokens.len()) {
@@ -405,9 +452,77 @@ pub fn check(heard: &str, said: &[Said], now: f64, playing: Option<&[String]>) -
     Echo::Part(kept.join(" "))
 }
 
+/// Words `range` of the utterance are echo of line `k`.
+fn mark(echo: &mut [bool], from: &mut [Option<usize>], range: std::ops::Range<usize>, k: usize) {
+    for i in range {
+        echo[i] = true;
+        from[i].get_or_insert(k);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overlapping_agents_are_both_echo() {
+        // 2026-12-02 15:57: ears-dev and big-dog spoke over each other; the
+        // filter kept "Waiting on CI Checking on" and typed it.
+        let lines = [
+            said("Done in code, tests pass. Pull request three oh eight is up, waiting on C I before I merge it.", 100.0),
+            said("Checking what Smash footage is already on rogue, one moment.", 105.8),
+        ];
+        assert_eq!(
+            check(
+                "Waiting on CI before I merge. Checking on smash footage is already on rogue. One moment.",
+                &lines,
+                111.0,
+                None,
+            ),
+            Echo::All
+        );
+    }
+
+    #[test]
+    fn spelled_letters_match_either_way() {
+        let lines = [said("The P R is waiting on CI before it can merge.", 100.0)];
+        assert_eq!(
+            check(
+                "the PR is waiting on C I before it can merge",
+                &lines,
+                104.0,
+                None
+            ),
+            Echo::All
+        );
+        // What is kept is written as heard.
+        assert_eq!(
+            check(
+                "please open the browser, the P R is waiting on CI before it can merge",
+                &lines,
+                104.0,
+                None
+            ),
+            Echo::Part("please open the browser,".into())
+        );
+    }
+
+    #[test]
+    fn a_seam_needs_two_different_lines() {
+        // Two own words inside one playing line's echo are kept.
+        let mut line = said("Call me awake when you need me.", 100.0);
+        line.who = vec!["centurion".into()];
+        let playing = ["centurion".to_string()];
+        assert_eq!(
+            check(
+                "call me awake hello there when you need",
+                &[line],
+                101.0,
+                Some(&playing)
+            ),
+            Echo::Part("hello there".into())
+        );
+    }
 
     fn said(text: &str, time: f64) -> Said {
         Said {
