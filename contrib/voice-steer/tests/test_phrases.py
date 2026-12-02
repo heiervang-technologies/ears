@@ -29,6 +29,8 @@ PAGE = {
     "Go to settings.": ("page.click", ["--notify", "click", "settings"]),
     "go to the search bar": ("page.click", ["--notify", "click", "the search bar"]),
     "Focus the search box.": ("page.focus", ["--notify", "focus", "the search box"]),
+    "focus on the comment field": ("page.focus", ["--notify", "focus", "the comment field"]),
+    "focus search": ("page.focus", ["--notify", "focus", "search"]),
     "Menu.": ("page.menu", ["--notify", "click", "menu"]),
     "open the menu": ("page.menu", ["--notify", "click", "menu"]),
     "Hamburger menu": ("page.menu", ["--notify", "click", "menu"]),
@@ -82,6 +84,9 @@ DICTATION = [
     "search for the bug in the parser before we ship the release tomorrow",
     "we should go back to the drawing board on this one",
     "type checking in rust is great",
+    # "focus <agent>" is voice-nav's, Hover focused or not
+    "focus big dog",
+    "focus ears dev",
     "press enter",
     "back 3",
     "the menu at that restaurant was great",

@@ -114,6 +114,14 @@ impl Mode {
         }
     }
 
+    /// The sub-mode of command mode that is on ([`crate::submode`]).
+    pub fn sub_name(&self) -> Option<&str> {
+        match self {
+            Mode::Command(state) => state.mode.sub_name(),
+            _ => None,
+        }
+    }
+
     /// Whether command mode is on and chanting.
     pub fn is_chanting(&self) -> bool {
         matches!(self, Mode::Command(state) if state.chant.is_some())
@@ -233,6 +241,12 @@ impl ModeFiles {
     /// Make the files show `kind`. A marker that already shows it is left
     /// alone; [`FILE`] is replaced whole, so a reader never sees half of it.
     pub fn publish(&self, kind: ModeKind) {
+        self.publish_sub(kind, None);
+    }
+
+    /// [`Self::publish`], with the sub-mode of command mode that is on
+    /// (`"sub"` in [`FILE`]).
+    pub fn publish_sub(&self, kind: ModeKind, sub: Option<&str>) {
         for marker in Marker::ALL {
             let Some(path) = self.path(marker) else {
                 continue;
@@ -247,7 +261,11 @@ impl ModeFiles {
             }
         }
         if let Some(dir) = &self.dir {
-            if let Err(e) = write_atomic(&dir.join(FILE), kind.json().as_bytes()) {
+            let json = match sub {
+                Some(sub) => serde_json::json!({ "mode": kind, "sub": sub }).to_string(),
+                None => kind.json(),
+            };
+            if let Err(e) = write_atomic(&dir.join(FILE), json.as_bytes()) {
                 tracing::warn!("Cannot write {}: {}", dir.join(FILE).display(), e);
             }
         }

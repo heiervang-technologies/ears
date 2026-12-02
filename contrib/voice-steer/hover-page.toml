@@ -45,7 +45,9 @@ run = ["hover-page", "--notify", "click", "{1}"]
 [[command]]
 name = "page.focus"
 app = "hover"
-phrases = ["focus(?: on)? (?!(?:left|right|up|down)$)([\\w']+(?: [\\w']+){0,4})"]
+# Only a field ("focus the search box"): "focus <agent>" is the desktop's
+# (voice-nav), even with Hover focused.
+phrases = ["focus(?: on)? ((?:[\\w']+ ){0,4}(?:field|box|bar|input|search|textbox|form|area|editor))"]
 run = ["hover-page", "--notify", "focus", "{1}"]
 
 # ------------------------------------------------------------------ type --

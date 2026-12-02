@@ -147,6 +147,8 @@ pub enum Effect {
     Colour(crate::colour_mode::Colour),
     /// Chanting on or off ([`crate::chant`]).
     Chant,
+    /// Into this sub-mode of command mode ([`crate::submode`]).
+    Sub(String),
     /// Hand what was meant to an agent: the words after "agent", else the
     /// last words that fired nothing ("" when there are none).
     Agent(String),
@@ -260,35 +262,40 @@ pub fn load_actions(path: &Path) -> Result<(ActionsFile, Vec<Action>)> {
     parse_actions(&text).map_err(err)
 }
 
+/// One action of a file, as specified.
+pub fn action_from_spec(spec: &ActionSpec) -> std::result::Result<Action, String> {
+    let effect = match (&spec.keys, &spec.run) {
+        (Some(keys), None) => {
+            if crate::commands::key_sequence(keys).is_none() {
+                return Err(format!("action {}: unknown keys {keys:?}", spec.name));
+            }
+            Effect::Keys(keys.clone())
+        }
+        (None, Some(run)) if !run.is_empty() => Effect::Run(run.clone()),
+        _ => {
+            return Err(format!(
+                "action {}: needs exactly one of `keys` or `run`",
+                spec.name
+            ))
+        }
+    };
+    if spec.rest && spec.run.is_none() {
+        return Err(format!("action {}: `rest` needs `run`", spec.name));
+    }
+    Ok(Action {
+        exact: spec.exact || spec.rest,
+        rest: spec.rest,
+        name: spec.name.clone(),
+        effect,
+        text: spec.text.clone(),
+    })
+}
+
 pub fn parse_actions(text: &str) -> std::result::Result<(ActionsFile, Vec<Action>), String> {
     let file: ActionsFile = toml::from_str(text).map_err(|e| e.to_string())?;
     let mut actions = builtins();
     for spec in &file.actions {
-        let effect = match (&spec.keys, &spec.run) {
-            (Some(keys), None) => {
-                if crate::commands::key_sequence(keys).is_none() {
-                    return Err(format!("action {}: unknown keys {keys:?}", spec.name));
-                }
-                Effect::Keys(keys.clone())
-            }
-            (None, Some(run)) if !run.is_empty() => Effect::Run(run.clone()),
-            _ => {
-                return Err(format!(
-                    "action {}: needs exactly one of `keys` or `run`",
-                    spec.name
-                ))
-            }
-        };
-        if spec.rest && spec.run.is_none() {
-            return Err(format!("action {}: `rest` needs `run`", spec.name));
-        }
-        let action = Action {
-            exact: spec.exact || spec.rest,
-            rest: spec.rest,
-            name: spec.name.clone(),
-            effect,
-            text: spec.text.clone(),
-        };
+        let action = action_from_spec(spec)?;
         // A file action replaces a built-in of the same name.
         match actions.iter_mut().find(|a| a.name == spec.name) {
             Some(existing) => *existing = action,
@@ -905,6 +912,9 @@ pub struct CommandMode {
     pub agent: Vec<String>,
     /// The last words that fired nothing, for `agent`.
     pub last_miss: Option<String>,
+    /// The sub-modes there are ([`crate::submode`]), and the one that is on.
+    pub modes: Vec<std::sync::Arc<crate::submode::SubMode>>,
+    pub sub: Option<crate::submode::Active>,
 }
 
 /// What an utterance in command mode came to.
@@ -1213,6 +1223,7 @@ impl CommandMode {
     /// (all of them, or none until the rest are embedded).
     fn open(paths: Paths) -> Result<Self> {
         let (file, mut actions) = load_actions(&paths.actions)?;
+        let paths_actions = paths.actions.clone();
         // Known mishearings of the phrasings (`action:<name>`, see `crate::cs`).
         crate::cs::apply_actions(&mut actions, &crate::cs::active());
         let embedder = Embedder::new(&file.server);
@@ -1253,6 +1264,8 @@ impl CommandMode {
             last_auto: None,
             agent: file.agent,
             last_miss: None,
+            modes: crate::submode::load_dir(&crate::submode::dir(&paths_actions)),
+            sub: None,
         })
     }
 
@@ -1266,7 +1279,48 @@ impl CommandMode {
     /// cs variants included), so the audio embedding need not be waited
     /// for. Not while `ears teach` waits to label the voice.
     pub fn fires_by_words(&self, words: &str) -> bool {
-        self.by_words(words).0.is_some() && !self.paths.state_dir.join(TEACH).exists()
+        (self.by_sub(words).is_some() || self.by_words(words).0.is_some())
+            && !self.paths.state_dir.join(TEACH).exists()
+    }
+
+    /// What the words do by a sub-mode ([`crate::submode`]): enter one
+    /// (from command mode or another sub-mode), leave the one that is on
+    /// (for dictation), or fire one of its actions. Ahead of command mode's
+    /// own actions, by words only.
+    pub fn by_sub(&self, words: &str) -> Option<(String, Effect)> {
+        if let Some(active) = &self.sub {
+            if active.mode.left_by(words) {
+                return Some(("leave".into(), Effect::Leave));
+            }
+            if let Some((action, rest)) = active.mode.fires(words) {
+                let effect = match (action.effect.clone(), rest) {
+                    (Effect::Run(mut argv), Some(arg)) if action.rest => {
+                        argv.push(arg);
+                        Effect::Run(argv)
+                    }
+                    (effect, _) => effect,
+                };
+                return Some((action.name.clone(), effect));
+            }
+        }
+        crate::submode::entered_by(&self.modes, words)
+            .filter(|m| self.sub.as_ref().is_none_or(|a| a.mode.name != m.name))
+            .map(|m| (m.name.clone(), Effect::Sub(m.name.clone())))
+    }
+
+    /// Turn sub-mode `name` on (the one on before goes off first).
+    pub fn enter_sub(&mut self, name: &str) -> bool {
+        let Some(mode) = self.modes.iter().find(|m| m.name == name).cloned() else {
+            return false;
+        };
+        self.sub = None;
+        self.sub = Some(crate::submode::Active::enter(mode));
+        true
+    }
+
+    /// The sub-mode that is on.
+    pub fn sub_name(&self) -> Option<&str> {
+        self.sub.as_ref().map(|a| a.mode.name.as_str())
     }
 
     /// The action the words name, and for a `rest` action what follows.
@@ -1330,6 +1384,16 @@ impl CommandMode {
     /// embedding worked) and its transcript (`words`, "" if the ASR did not
     /// answer in time). See [`combine`].
     pub async fn hear_with(&mut self, audio: Option<Vec<f32>>, words: &str) -> (Outcome, Hearing) {
+        if let Some((name, effect)) = self.by_sub(words) {
+            let hearing = Hearing {
+                words: words.trim().to_string(),
+                by: Some("words"),
+                mode: Some("command"),
+                ..Default::default()
+            };
+            self.write_last(&hearing);
+            return (Outcome::Fire { name, effect }, hearing);
+        }
         let ready = self.ready();
         let (by_words, rest) = self.by_words(words);
         let mut hearing = Hearing {
