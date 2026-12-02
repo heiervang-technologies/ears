@@ -1675,7 +1675,10 @@ impl StreamingEngine {
         let outcome = match command {
             Command::Enter | Command::SignOff => run_blocking(TextInput::send_enter),
             Command::NewLine => run_blocking(TextInput::send_new_line),
-            Command::Keys(combo) => match crate::commands::key_sequence(combo) {
+            Command::Keys(combo) => match crate::commands::key_sequence(
+                self.commands
+                    .keys_in(combo, crate::ghost::hyprland_active_class().as_deref()),
+            ) {
                 Some(sequence) => run_blocking(move || TextInput::send_key_sequence(&sequence)),
                 None => return,
             },

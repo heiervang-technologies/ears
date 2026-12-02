@@ -73,6 +73,13 @@ pub struct VoiceCommands {
     /// times.
     #[serde(default = "default_keys", deserialize_with = "more_keys")]
     pub keys: BTreeMap<String, String>,
+    /// Per window class, key combinations pressed differently there: a
+    /// combination a key phrase presses -> what that app needs instead.
+    /// Built in: Discord (and Vesktop) underline with Ctrl+U, so "clear"
+    /// (`ctrl+u`) selects the message and deletes it there. Config tables
+    /// add to these: `[commands.app_keys.slack] "ctrl+u" = "ctrl+a backspace"`.
+    #[serde(default = "default_app_keys", deserialize_with = "more_app_keys")]
+    pub app_keys: BTreeMap<String, BTreeMap<String, String>>,
     /// How long a recognized command is shown in the accept colour (the
     /// ghost's frozen colour) before its key is pressed, in milliseconds.
     /// 0: press at once.
@@ -767,6 +774,38 @@ fn more_keys<'de, D: serde::Deserializer<'de>>(
     Ok(keys)
 }
 
+fn default_app_keys() -> BTreeMap<String, BTreeMap<String, String>> {
+    let clear: BTreeMap<String, String> = [
+        ("ctrl+u", "ctrl+a backspace"),
+        ("ctrl+u*40", "ctrl+a backspace"),
+    ]
+    .into_iter()
+    .map(|(from, to)| (from.to_string(), to.to_string()))
+    .collect();
+    [("discord", clear.clone()), ("vesktop", clear)]
+        .into_iter()
+        .map(|(app, keys)| (app.to_string(), keys))
+        .collect()
+}
+
+/// `[commands.app_keys]` over [`default_app_keys`], entry by entry.
+fn more_app_keys<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> Result<BTreeMap<String, BTreeMap<String, String>>, D::Error> {
+    let mut all = default_app_keys();
+    for (app, keys) in BTreeMap::<String, BTreeMap<String, String>>::deserialize(de)? {
+        let entry = all.entry(app.to_lowercase()).or_default();
+        for (from, to) in keys {
+            if to.trim().is_empty() {
+                entry.remove(&from);
+            } else {
+                entry.insert(from, to);
+            }
+        }
+    }
+    Ok(all)
+}
+
 /// Most presses a counted key phrase makes ("up twenty").
 pub const KEY_REPEAT_MAX: usize = 20;
 
@@ -797,6 +836,7 @@ impl Default for VoiceCommands {
             sleep: default_sleep(),
             literal: default_literal(),
             keys: default_keys(),
+            app_keys: default_app_keys(),
             tail: default_tail(),
             accept_ms: default_accept_ms(),
             steer: Vec::new(),
@@ -892,6 +932,15 @@ pub fn normalize(text: &str) -> String {
 }
 
 impl VoiceCommands {
+    /// The keys to press for `combo` in a window of `class` ([`Self::app_keys`]).
+    pub fn keys_in<'a>(&'a self, combo: &'a str, class: Option<&str>) -> &'a str {
+        class
+            .and_then(|c| self.app_keys.get(&c.to_lowercase()))
+            .and_then(|keys| keys.get(combo.trim()))
+            .filter(|to| key_sequence(to).is_some())
+            .map_or(combo, String::as_str)
+    }
+
     /// The command this whole utterance is, if any. Run commands are
     /// recognized even when `enabled` is false.
     pub fn parse(&self, transcript: &str) -> Option<Command> {
@@ -1714,6 +1763,35 @@ mod tests {
         assert_eq!(commands.parse("Up the hill."), None);
         assert_eq!(commands.parse("escape velocity"), None);
         assert!(key_sequence("up*3").is_some());
+    }
+
+    #[test]
+    fn clear_in_discord_selects_and_deletes() {
+        let commands = VoiceCommands::default();
+        assert_eq!(
+            commands.keys_in("ctrl+u", Some("discord")),
+            "ctrl+a backspace"
+        );
+        assert_eq!(
+            commands.keys_in("ctrl+u*40", Some("Discord")),
+            "ctrl+a backspace"
+        );
+        assert_eq!(commands.keys_in("ctrl+u", Some("Alacritty")), "ctrl+u");
+        assert_eq!(commands.keys_in("ctrl+u", None), "ctrl+u");
+        let config: VoiceCommands = toml::from_str(
+            "[app_keys.Slack]\n\"ctrl+u\" = \"ctrl+a backspace\"\n[app_keys.discord]\n\"ctrl+u\" = \"\"\n",
+        )
+        .unwrap();
+        assert_eq!(config.keys_in("ctrl+u", Some("slack")), "ctrl+a backspace");
+        assert_eq!(
+            config.keys_in("ctrl+u", Some("discord")),
+            "ctrl+u",
+            "removed"
+        );
+        assert_eq!(
+            config.keys_in("ctrl+u*40", Some("discord")),
+            "ctrl+a backspace"
+        );
     }
 
     #[test]
