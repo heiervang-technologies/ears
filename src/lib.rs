@@ -26,6 +26,7 @@ pub mod level;
 pub mod lock;
 pub mod log_rotate;
 pub mod mic_check;
+pub mod one_word;
 pub mod pcm;
 pub mod process;
 pub mod prompt;

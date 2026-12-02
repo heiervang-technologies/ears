@@ -828,6 +828,8 @@ pub enum Command {
     Keys(String),
     /// Type this text instead of interpreting it.
     Literal(String),
+    /// "In one word" on its own: join the last two dictated words.
+    Join,
     /// Start a program from `[commands.run]`.
     Run {
         /// The entry's name, e.g. "friend-wake".
@@ -849,6 +851,7 @@ impl Command {
             Command::Backtrack => "backtrack",
             Command::Keys(_) => "keys",
             Command::Literal(_) => "literal",
+            Command::Join => "join",
             Command::Run { .. } => "run",
         }
     }
@@ -957,6 +960,9 @@ impl VoiceCommands {
         }
         if is(&self.backtrack) {
             return Some(Command::Backtrack);
+        }
+        if crate::one_word::is_phrase(said) {
+            return Some(Command::Join);
         }
         for word in &self.back {
             let prefix = normalize(word);
@@ -1725,6 +1731,15 @@ mod tests {
             Some(Command::Keys("ctrl+u*40".into()))
         );
         assert_eq!(commands.parse("clear two"), None, "sequences take no count");
+    }
+
+    #[test]
+    fn in_one_word_alone_joins() {
+        let commands = over();
+        assert_eq!(commands.parse("In one word."), Some(Command::Join));
+        assert_eq!(commands.parse("as one word"), Some(Command::Join));
+        assert_eq!(commands.parse("fore grounder in one word"), None);
+        assert!(Command::Join.presses_key());
     }
 
     #[test]
