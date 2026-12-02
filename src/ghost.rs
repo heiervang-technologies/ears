@@ -624,6 +624,15 @@ pub struct GhostClient {
     path: PathBuf,
     conn: Option<(UnixStream, BufReader<UnixStream>)>,
     active_class: fn() -> Option<String>,
+    /// The focused window's process, to tell two windows of one app apart.
+    active_pid: fn() -> Option<u32>,
+    /// Each input context the addon reported (by its id), and the process
+    /// of the window it was first seen focused in. An fcitx5 Wayland input
+    /// context belongs to one client, so the same id focused while another
+    /// process's window is active is a stale focus: text committed there
+    /// goes nowhere (2026-12-02: dictation into Alacritty vanished until
+    /// fcitx5 restarted).
+    owners: std::collections::HashMap<String, u32>,
     /// Remember an addon that does not understand frozen boundaries.
     no_frozen: bool,
     no_panel: bool,
@@ -634,6 +643,7 @@ impl GhostClient {
     pub fn new(path: PathBuf) -> Self {
         let mut client = Self::with_focus_probe(path, hyprland_active_class);
         client.overflow_probe = crate::ghost_terminal::overflows;
+        client.active_pid = || hyprland_active_window().and_then(|w| w.pid);
         client
     }
 
@@ -643,6 +653,8 @@ impl GhostClient {
             path,
             conn: None,
             active_class,
+            active_pid: || None,
+            owners: std::collections::HashMap::new(),
             no_frozen: false,
             no_panel: false,
             overflow_probe: |_| None,
@@ -683,7 +695,36 @@ impl GhostClient {
         let Some(program) = program else {
             return Ok(false);
         };
-        Ok((self.active_class)().is_some_and(|class| program.eq_ignore_ascii_case(&class)))
+        // "Alacritty\t<input context id>" from an addon that reports it.
+        let (program, context) = match program.split_once('\t') {
+            Some((program, id)) => (program.trim(), Some(id.trim())),
+            None => (program.as_str(), None),
+        };
+        if !(self.active_class)().is_some_and(|class| program.eq_ignore_ascii_case(&class)) {
+            return Ok(false);
+        }
+        let (Some(context), Some(pid)) = (context.filter(|c| !c.is_empty()), (self.active_pid)())
+        else {
+            return Ok(true);
+        };
+        let owner = *self.owners.entry(context.to_string()).or_insert(pid);
+        if owner != pid {
+            tracing::warn!(
+                "fcitx5 focus is stale: its input context {} belongs to process {}, the focused window is {}'s; typing instead",
+                context,
+                owner,
+                pid
+            );
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    /// Ask the focused window's process with `probe` (tests; the default
+    /// asks Hyprland).
+    pub fn with_pid_probe(mut self, probe: fn() -> Option<u32>) -> Self {
+        self.active_pid = probe;
+        self
     }
 
     /// Show `text` as the ghost, replacing the previous one. Returns
@@ -856,6 +897,39 @@ mod tests {
     /// Minimal stand-in for the addon: records lines, reports "TestApp" as
     /// focused and answers "OK preedit". With `drop_on_commit` it hangs up
     /// on `C` without replying, like an addon that crashed mid-commit.
+    #[test]
+    fn a_stale_input_context_is_not_committed_to() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static PID: AtomicU32 = AtomicU32::new(100);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ghost.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { return };
+                let mut writer = stream.try_clone().unwrap();
+                for line in BufReader::new(stream).lines() {
+                    let Ok(line) = line else { break };
+                    let reply: &[u8] = if line == "S" {
+                        b"OK preedit TestApp\tctx1\n"
+                    } else {
+                        b"OK preedit\n"
+                    };
+                    let _ = writer.write_all(reply);
+                }
+            }
+        });
+        let mut client = GhostClient::with_focus_probe(path, focus_on_test_app)
+            .with_pid_probe(|| Some(PID.load(Ordering::SeqCst)));
+        assert_eq!(client.commit("one"), Delivery::Delivered);
+        assert_eq!(client.commit("two"), Delivery::Delivered);
+        // Another window of the same app focused, fcitx5 still on ctx1.
+        PID.store(200, Ordering::SeqCst);
+        assert_eq!(client.commit("three"), Delivery::NotDelivered);
+        PID.store(100, Ordering::SeqCst);
+        assert_eq!(client.commit("four"), Delivery::Delivered);
+    }
+
     fn fake_addon_with(path: PathBuf, drop_on_commit: bool) -> mpsc::Receiver<String> {
         let listener = UnixListener::bind(&path).unwrap();
         let (tx, rx) = mpsc::channel();
