@@ -58,6 +58,8 @@ pub struct Look {
     pub warn: Option<&'static str>,
     pub loading: bool,
     pub cc: bool,
+    /// The sub-mode of command mode that is on ("browse"), sent only then.
+    pub sub: Option<String>,
 }
 
 impl Look {
@@ -71,6 +73,9 @@ impl Look {
         f.insert("warn".into(), json!(self.warn));
         f.insert("loading".into(), json!(self.loading));
         f.insert("cc".into(), json!(self.cc));
+        if let Some(sub) = &self.sub {
+            f.insert("sub".into(), json!(sub));
+        }
         line("state", f)
     }
 }
@@ -181,7 +186,9 @@ pub fn look(
     typing_on: bool,
     now_ms: u64,
 ) -> Look {
-    let mode = read_json(&dir.join(crate::vad_mode::FILE))
+    let mode_file = read_json(&dir.join(crate::vad_mode::FILE));
+    let mode = mode_file
+        .as_ref()
         .and_then(|m| m.get("mode")?.as_str().map(str::to_owned));
     let marker = |name: &str| dir.join(name).exists();
     let state = if !vad_alive {
@@ -218,6 +225,10 @@ pub fn look(
         warn,
         loading: state != "off" && command && marker(crate::command_mode::LOADING),
         cc: captioned(dir, state, route),
+        sub: mode_file
+            .as_ref()
+            .filter(|_| vad_alive && route == "embed")
+            .and_then(|m| m.get("sub")?.as_str().map(str::to_owned)),
     }
 }
 
@@ -450,6 +461,18 @@ mod tests {
         )
         .unwrap();
         assert_eq!(at(true).route, "embed", "a dead asker's decision is over");
+        std::fs::write(
+            d.join(crate::vad_mode::FILE),
+            r#"{"mode":"command","sub":"browse"}"#,
+        )
+        .unwrap();
+        assert_eq!(at(true).sub.as_deref(), Some("browse"));
+        assert_eq!(at(true).to_line(0.0)["sub"], "browse");
+        assert_eq!(
+            look(d, false, Some(&health(0)), true, 99_999).sub,
+            None,
+            "nothing while VAD is off"
+        );
     }
 
     #[test]
