@@ -1647,6 +1647,10 @@ impl StreamingEngine {
             self.delete_typed(command, heard);
             return;
         }
+        if matches!(command, Command::Join) {
+            self.join_typed(heard);
+            return;
+        }
         let start = Instant::now();
         let outcome = match command {
             Command::Enter | Command::SignOff => run_blocking(TextInput::send_enter),
@@ -1656,6 +1660,7 @@ impl StreamingEngine {
                 None => return,
             },
             Command::Literal(_)
+            | Command::Join
             | Command::Undo
             | Command::Back(_)
             | Command::Backtrack
@@ -1861,6 +1866,56 @@ impl StreamingEngine {
             crate::desktop::AudioFeedback::beep_done().ok();
             self.send_event(StreamingEvent::VoiceCommand {
                 name: command.label(),
+                text: heard.to_string(),
+            });
+        }
+    }
+
+    /// "In one word" on its own: retype the last two dictated words as one
+    /// ("fore grounder" becomes "foregrounder").
+    fn join_typed(&mut self, heard: &str) {
+        let cut = match self.delete_cut(&crate::commands::Command::Back(2)) {
+            Ok(cut) => cut,
+            Err(reason) => {
+                self.discard(reason);
+                return;
+            }
+        };
+        let region = self.accumulated_text[cut..].to_string();
+        let words: Vec<&str> = region.split_whitespace().collect();
+        if words.len() < 2 {
+            self.discard("nothing to join");
+            return;
+        }
+        let lead = &region[..region.len() - region.trim_start().len()];
+        let replacement = format!("{lead}{}", crate::one_word::joined(&words));
+        let erase = region.chars().count();
+        let mode = self.typing_mode;
+        let start = Instant::now();
+        let retyped = replacement.clone();
+        let outcome = run_blocking(move || {
+            TextInput::send_backspaces(erase)?;
+            TextInput::type_text(&retyped, mode)
+        })
+        .map(|()| 0)
+        .map_err(|e| {
+            crate::progressive_typing::ProgressiveTypingError::TextInputError(e.to_string())
+        });
+        if self.handle_typing_outcome(outcome, start) {
+            self.forget_typed_after(cut);
+            let before = self.accumulated_text.len();
+            self.accumulated_text.push_str(&replacement);
+            self.progressive_typing
+                .set_typed_text(&self.accumulated_text);
+            self.note_typed(replacement.chars().count(), before);
+            info!(
+                "Voice command: join, {:?} as {:?}",
+                region.trim(),
+                replacement.trim()
+            );
+            crate::desktop::AudioFeedback::beep_done().ok();
+            self.send_event(StreamingEvent::VoiceCommand {
+                name: "join".into(),
                 text: heard.to_string(),
             });
         }
