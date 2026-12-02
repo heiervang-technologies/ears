@@ -12,7 +12,7 @@
 //   T          observe: OK state <bytes> <escaped text> (does not claim ownership)
 //   C <text>   clear the ghost and commit <text> to the application
 //   X          clear the ghost without committing
-//   S          status query
+//   S          status query: OK <mode> <program>\t<input context id>
 //
 // Every command gets one reply line:
 //   OK preedit|panel|none   (how the ghost is being displayed / was sent)
@@ -395,9 +395,18 @@ private:
             if (!ghostIc_.get()) clearGhost();
             return "OK state " + std::to_string(frozenBytes_) + " " + escape(ghostText_);
         case 'S': {
+            // "OK <mode> <program>\t<input context id>": the id lets ears
+            // tell a stale focus (one client's context still focused while
+            // another window is active) from the real one.
             auto *ic = focusedNow();
-            return ic ? "OK " + mode(ic) + " " + ic->program()
-                      : std::string("OK none");
+            if (!ic) return "OK none";
+            static const char hex[] = "0123456789abcdef";
+            std::string id;
+            for (auto byte : ic->uuid()) {
+                id += hex[byte >> 4];
+                id += hex[byte & 0xf];
+            }
+            return "OK " + mode(ic) + " " + ic->program() + "\t" + id;
         }
         default:
             return "ERR unknown command";

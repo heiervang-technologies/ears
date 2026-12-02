@@ -1332,6 +1332,26 @@ impl StreamingEngine {
             journal.transcript(&ctx, &transcript);
         }
 
+        // A sub-mode's enter phrase ("browse"): command mode, in that
+        // sub-mode. Not from standby: only "command" wakes.
+        if let Some(sub) = self
+            .command_paths
+            .as_ref()
+            .filter(|_| !self.mode.is_standby())
+            .and_then(|paths| {
+                let modes = crate::submode::load_dir(&crate::submode::dir(&paths.actions));
+                crate::submode::entered_by(&modes, &transcript).map(|m| m.name.clone())
+            })
+        {
+            let decided = Instant::now();
+            self.subtitle_command(&transcript);
+            if !self.mode.is_command() {
+                self.enter_command_mode(&transcript).await;
+            }
+            self.enter_sub_mode(&sub);
+            self.dictation_command_timed(&format!("{sub}-mode"), &transcript, asr_done, decided);
+            return Ok(());
+        }
         // Also from standby: "command" is a way back in, like a wake phrase.
         if self.command_paths.is_some()
             && crate::command_mode::ENTER_PHRASES
@@ -1647,6 +1667,10 @@ impl StreamingEngine {
             self.delete_typed(command, heard);
             return;
         }
+        if matches!(command, Command::Join) {
+            self.join_typed(heard);
+            return;
+        }
         let start = Instant::now();
         let outcome = match command {
             Command::Enter | Command::SignOff => run_blocking(TextInput::send_enter),
@@ -1656,6 +1680,7 @@ impl StreamingEngine {
                 None => return,
             },
             Command::Literal(_)
+            | Command::Join
             | Command::Undo
             | Command::Back(_)
             | Command::Backtrack
@@ -1866,6 +1891,56 @@ impl StreamingEngine {
         }
     }
 
+    /// "In one word" on its own: retype the last two dictated words as one
+    /// ("fore grounder" becomes "foregrounder").
+    fn join_typed(&mut self, heard: &str) {
+        let cut = match self.delete_cut(&crate::commands::Command::Back(2)) {
+            Ok(cut) => cut,
+            Err(reason) => {
+                self.discard(reason);
+                return;
+            }
+        };
+        let region = self.accumulated_text[cut..].to_string();
+        let words: Vec<&str> = region.split_whitespace().collect();
+        if words.len() < 2 {
+            self.discard("nothing to join");
+            return;
+        }
+        let lead = &region[..region.len() - region.trim_start().len()];
+        let replacement = format!("{lead}{}", crate::one_word::joined(&words));
+        let erase = region.chars().count();
+        let mode = self.typing_mode;
+        let start = Instant::now();
+        let retyped = replacement.clone();
+        let outcome = run_blocking(move || {
+            TextInput::send_backspaces(erase)?;
+            TextInput::type_text(&retyped, mode)
+        })
+        .map(|()| 0)
+        .map_err(|e| {
+            crate::progressive_typing::ProgressiveTypingError::TextInputError(e.to_string())
+        });
+        if self.handle_typing_outcome(outcome, start) {
+            self.forget_typed_after(cut);
+            let before = self.accumulated_text.len();
+            self.accumulated_text.push_str(&replacement);
+            self.progressive_typing
+                .set_typed_text(&self.accumulated_text);
+            self.note_typed(replacement.chars().count(), before);
+            info!(
+                "Voice command: join, {:?} as {:?}",
+                region.trim(),
+                replacement.trim()
+            );
+            crate::desktop::AudioFeedback::beep_done().ok();
+            self.send_event(StreamingEvent::VoiceCommand {
+                name: "join".into(),
+                text: heard.to_string(),
+            });
+        }
+    }
+
     /// Text from byte `cut` on is gone from the screen: drop it from the
     /// text ears believes it typed, and from the remembered utterances.
     fn forget_typed_after(&mut self, cut: usize) {
@@ -1962,7 +2037,8 @@ impl StreamingEngine {
     /// show it. Removes a stale one now.
     pub fn set_standby_marker(&mut self, path: PathBuf) {
         self.mode_files.standby = Some(path);
-        self.mode_files.publish(self.mode.kind());
+        self.mode_files
+            .publish_sub(self.mode.kind(), self.mode.sub_name());
     }
 
     pub fn is_standby(&self) -> bool {
@@ -1986,7 +2062,7 @@ impl StreamingEngine {
         let (old, new) = (from.kind(), self.mode.kind());
         // Dropping command mode's state also stops loading its anchors.
         drop(from);
-        self.mode_files.publish(new);
+        self.mode_files.publish_sub(new, self.mode.sub_name());
         if old == new {
             return;
         }
@@ -2457,7 +2533,8 @@ impl StreamingEngine {
         self.command_paths = Some(crate::command_mode::Paths::new(state_dir));
         self.exact_phrases = None;
         self.mode_files.dir = Some(state_dir.to_path_buf());
-        self.mode_files.publish(self.mode.kind());
+        self.mode_files
+            .publish_sub(self.mode.kind(), self.mode.sub_name());
     }
 
     /// Allow vision mode (pink), from `[vision] enabled`.
@@ -2904,6 +2981,22 @@ impl StreamingEngine {
         }
     }
 
+    /// Turn sub-mode `sub` of command mode on ([`crate::submode`]),
+    /// command mode being on.
+    fn enter_sub_mode(&mut self, sub: &str) {
+        let entered = self.mode.command_mut().is_some_and(|m| m.enter_sub(sub));
+        if !entered {
+            warn!("No sub-mode {:?}", sub);
+            return;
+        }
+        self.mode_files
+            .publish_sub(self.mode.kind(), self.mode.sub_name());
+        self.send_event(StreamingEvent::VoiceCommand {
+            name: format!("{sub}-mode"),
+            text: String::new(),
+        });
+    }
+
     fn leave_command_mode(&mut self) {
         // A chant is command mode's: it ends with it.
         if self.mode.is_command() {
@@ -3166,6 +3259,10 @@ impl StreamingEngine {
             Effect::Chant => {
                 crate::desktop::AudioFeedback::beep_done().ok();
                 self.set_chant(None);
+            }
+            Effect::Sub(sub) => {
+                crate::desktop::AudioFeedback::beep_done().ok();
+                self.enter_sub_mode(&sub);
             }
             Effect::Agent(intent) => {
                 let program = self
