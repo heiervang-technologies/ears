@@ -28,6 +28,14 @@ pub struct TextFilters {
     /// Proportion of foreign characters allowed before ignoring the text (0.0 to 1.0)
     #[serde(default = "default_alphabet_threshold")]
     pub alphabet_threshold: f32,
+    /// "fore grounder in one word" is written "foregrounder"
+    /// ([`crate::one_word`]). Default: true.
+    #[serde(default = "default_one_word")]
+    pub one_word: bool,
+}
+
+fn default_one_word() -> bool {
+    true
 }
 
 impl Default for TextFilters {
@@ -37,6 +45,7 @@ impl Default for TextFilters {
             remove_punctuation: false,
             strict_alphabet: true,
             alphabet_threshold: default_alphabet_threshold(),
+            one_word: default_one_word(),
         }
     }
 }
@@ -53,6 +62,10 @@ impl TextFilters {
 
         if self.strict_alphabet && self.exceeds_alphabet_threshold(&result, language) {
             return String::new();
+        }
+
+        if self.one_word {
+            result = crate::one_word::join(&result);
         }
 
         if self.remove_punctuation {

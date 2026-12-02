@@ -126,6 +126,10 @@ impl WhisperClient {
             client: Client::builder()
                 .connect_timeout(Duration::from_secs(2))
                 .timeout(Duration::from_secs(30))
+                // A pooled connection can die quietly (a wifi hop, a NAT,
+                // a restarted pod); do not keep idle ones long, and probe.
+                .pool_idle_timeout(Duration::from_secs(15))
+                .tcp_keepalive(Duration::from_secs(10))
                 .build()
                 .expect("Failed to build HTTP client"),
             server_url: server_url.into(),
@@ -214,6 +218,10 @@ impl WhisperClient {
             client: Client::builder()
                 .connect_timeout(Duration::from_secs(2))
                 .timeout(Duration::from_secs(30))
+                // A pooled connection can die quietly (a wifi hop, a NAT,
+                // a restarted pod); do not keep idle ones long, and probe.
+                .pool_idle_timeout(Duration::from_secs(15))
+                .tcp_keepalive(Duration::from_secs(10))
                 .build()
                 .expect("Failed to build HTTP client"),
             server_url: server_url.into(),
@@ -416,8 +424,22 @@ impl WhisperClient {
 
         let transcription = self.transcribe_retrying(path, grammar, prompt);
         let (text, early) = if overlap {
-            let (text, heard) = tokio::join!(transcription, self.hears_speech(path, true));
-            (text?, Some(heard))
+            let check = self.hears_speech(path, true);
+            tokio::pin!(transcription, check);
+            tokio::select! {
+                heard = &mut check => {
+                    // Unsure audio the model does not hear as speech is
+                    // dropped whatever its transcript: do not wait for it.
+                    // A transcription stuck on a dead connection held the
+                    // VAD loop until its audio backlog overflowed (2026-12-02).
+                    if verify && heard != Some(true) {
+                        info!("Dropping unsure audio: not confirmed as speech");
+                        return Err(WhisperError::EmptyTranscription);
+                    }
+                    (transcription.await?, Some(heard))
+                }
+                text = &mut transcription => (text?, Some(check.await)),
+            }
         } else {
             (transcription.await?, None)
         };
@@ -1314,6 +1336,38 @@ mod tests {
             assert!(took >= delay);
             assert_eq!(took < delay * 2, expect_fast, "overlap {overlap}: {took:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn unsure_audio_heard_as_no_speech_does_not_wait_for_its_transcript() {
+        use wiremock::{matchers::path, Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(path("/v1/audio/transcriptions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"text": "Drop it."}))
+                    .set_delay(Duration::from_secs(20)),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{"message": {"content": "language None<asr_text>"}}]
+            })))
+            .mount(&server)
+            .await;
+        let wav = wav_file();
+        let client = WhisperClient::new(server.uri())
+            .with_model(Some("m".into()))
+            .with_speech_check_overlap_ms(3000);
+        let start = std::time::Instant::now();
+        let result = client.transcribe_checked(wav.path(), None, true).await;
+        assert!(matches!(result, Err(WhisperError::EmptyTranscription)));
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            start.elapsed()
+        );
     }
 
     #[tokio::test]
