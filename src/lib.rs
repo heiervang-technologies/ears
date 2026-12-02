@@ -31,6 +31,7 @@ pub mod pcm;
 pub mod process;
 pub mod prompt;
 pub mod state;
+pub mod submode;
 pub mod subtitles;
 
 // Iteration 4: Whisper integration

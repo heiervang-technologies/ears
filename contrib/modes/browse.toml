@@ -1,0 +1,37 @@
+# Browse mode: a sub-mode of command mode for voice browsing in Hover.
+# Copy to ~/.config/ears/modes/browse.toml. See src/submode.rs.
+label = "browse mode"
+enter = ["browse", "browse mode", "start browsing"]
+leave = ["stop browsing", "done browsing"]
+on_enter = ["hover-voice", "labels", "on"]
+on_leave = ["hover-voice", "labels", "off"]
+# A label said on its own ("twelve") clicks it.
+number = ["hover-voice", "click"]
+
+[[action]]
+name = "click"
+text = ["click", "press"]
+run = ["hover-voice", "click"]
+rest = true
+
+[[action]]
+name = "open"
+text = ["open", "open in new tab"]
+run = ["hover-voice", "open"]
+rest = true
+
+[[action]]
+name = "type"
+text = ["type", "write"]
+run = ["hover-voice", "type"]
+rest = true
+
+[[action]]
+name = "show-labels"
+text = ["show labels", "labels on"]
+run = ["hover-voice", "labels", "on"]
+
+[[action]]
+name = "hide-labels"
+text = ["hide labels", "labels off"]
+run = ["hover-voice", "labels", "off"]
