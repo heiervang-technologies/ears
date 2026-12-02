@@ -10,6 +10,28 @@
 /// Shell text for a constrained transcript: spoken symbols joined, a
 /// trailing sentence period or comma dropped.
 pub fn clean(text: &str) -> String {
+    let out = spoken(text);
+    match alias(&out) {
+        Some(alias) => alias.to_string(),
+        None => out,
+    }
+}
+
+/// Spoken commands that stand for a shorter one of the user's: a bare
+/// "tmux attach" is `ts` (dotfiles `bash/alias/tmux.sh`), which attaches to
+/// the only session or picks one when there are several.
+fn alias(command: &str) -> Option<&'static str> {
+    let words = command
+        .split(|c: char| c.is_whitespace() || c == '-')
+        .filter(|w| !w.is_empty())
+        .collect::<Vec<_>>();
+    match words.as_slice() {
+        ["tmux" | "teamux" | "timux", "attach" | "a"] | ["t", "mux", "attach" | "a"] => Some("ts"),
+        _ => None,
+    }
+}
+
+fn spoken(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text.trim();
     while !rest.is_empty() {
@@ -163,6 +185,18 @@ mod tests {
         assert_eq!(clean_frozen("ls dash la", 7), ("ls -la".into(), 0));
         assert_eq!(clean_frozen("ls dash la", 2), ("ls -la".into(), 2));
         assert_eq!(clean_frozen("ls", 99), ("ls".into(), 2));
+    }
+
+    #[test]
+    fn tmux_attach_is_ts() {
+        assert_eq!(clean("tmux attach"), "ts");
+        assert_eq!(clean("tmux attach."), "ts");
+        assert_eq!(clean("tmux-attach"), "ts");
+        assert_eq!(clean("t mux attach"), "ts");
+        assert_eq!(clean("tmux a"), "ts");
+        assert_eq!(clean("tmux attach dash t work"), "tmux attach -t work");
+        assert_eq!(clean("tmux ls"), "tmux ls");
+        assert_eq!(clean_frozen("tmux attach", 5), ("ts".into(), 0));
     }
 
     #[test]

@@ -67,8 +67,11 @@ pub struct VoiceCommands {
     #[serde(default = "default_tail")]
     pub tail: bool,
     /// Phrases that press a key combination, e.g. `background = "ctrl+b"`.
-    /// See [`keycodes`] for the key names.
-    #[serde(default)]
+    /// See [`keycodes`] for the key names. Built in: "escape" and "up"
+    /// (config entries override them; `""` removes one). A phrase bound to
+    /// a single combination also takes a count: "up three" presses Up three
+    /// times.
+    #[serde(default = "default_keys", deserialize_with = "more_keys")]
     pub keys: BTreeMap<String, String>,
     /// How long a recognized command is shown in the accept colour (the
     /// ghost's frozen colour) before its key is pressed, in milliseconds.
@@ -742,6 +745,31 @@ fn default_literal() -> Vec<String> {
     vec!["literal".into()]
 }
 
+fn default_keys() -> BTreeMap<String, String> {
+    [("escape", "esc"), ("up", "up")]
+        .into_iter()
+        .map(|(phrase, combo)| (phrase.to_string(), combo.to_string()))
+        .collect()
+}
+
+/// `[commands.keys]` over [`default_keys`]: a configured phrase replaces a
+/// built-in one, and an empty combination removes it.
+fn more_keys<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> Result<BTreeMap<String, String>, D::Error> {
+    let mut keys = default_keys();
+    for (phrase, combo) in BTreeMap::<String, String>::deserialize(de)? {
+        keys.retain(|p, _| normalize(p) != normalize(&phrase));
+        if !combo.trim().is_empty() {
+            keys.insert(phrase, combo);
+        }
+    }
+    Ok(keys)
+}
+
+/// Most presses a counted key phrase makes ("up twenty").
+pub const KEY_REPEAT_MAX: usize = 20;
+
 fn default_steer_timeout_ms() -> u64 {
     800
 }
@@ -768,7 +796,7 @@ impl Default for VoiceCommands {
             wake: default_wake(),
             sleep: default_sleep(),
             literal: default_literal(),
-            keys: BTreeMap::new(),
+            keys: default_keys(),
             tail: default_tail(),
             accept_ms: default_accept_ms(),
             steer: Vec::new(),
@@ -948,6 +976,26 @@ impl VoiceCommands {
         {
             return Some(Command::Keys(combo.clone()));
         }
+        // "up three": a phrase bound to one combination, then a count.
+        for (phrase, combo) in &self.keys {
+            let phrase = normalize(phrase);
+            let single = !combo.trim().contains([' ', ',', '*']);
+            if phrase.is_empty() || !single || keycodes(combo).is_none() {
+                continue;
+            }
+            if let Some(n) = said
+                .strip_prefix(&phrase)
+                .and_then(|rest| rest.strip_prefix(' '))
+                .and_then(|n| count_up_to(n, KEY_REPEAT_MAX))
+            {
+                let combo = combo.trim();
+                return Some(Command::Keys(if n == 1 {
+                    combo.to_string()
+                } else {
+                    format!("{combo}*{n}")
+                }));
+            }
+        }
         for word in &self.literal {
             let prefix = normalize(word);
             if prefix.is_empty() {
@@ -1124,6 +1172,11 @@ fn rest_after(transcript: &str, phrase: &str, said: &str) -> String {
 /// A spoken count from 1 to [`BACK_MAX_WORDS`]: digits, number words, and
 /// the homophones ASR writes for them ("to", "for").
 fn count(word: &str) -> Option<usize> {
+    count_up_to(word, BACK_MAX_WORDS)
+}
+
+/// A spoken count from 1 to `max`, as [`count`] reads it.
+fn count_up_to(word: &str, max: usize) -> Option<usize> {
     let n = match word {
         "one" | "won" => 1,
         "two" | "to" | "too" => 2,
@@ -1135,9 +1188,19 @@ fn count(word: &str) -> Option<usize> {
         "eight" => 8,
         "nine" => 9,
         "ten" => 10,
+        "eleven" => 11,
+        "twelve" => 12,
+        "thirteen" => 13,
+        "fourteen" => 14,
+        "fifteen" => 15,
+        "sixteen" => 16,
+        "seventeen" => 17,
+        "eighteen" => 18,
+        "nineteen" => 19,
+        "twenty" => 20,
         digits => digits.parse().ok()?,
     };
-    (1..=BACK_MAX_WORDS).contains(&n).then_some(n)
+    (1..=max).contains(&n).then_some(n)
 }
 
 /// Linux input keycodes for a combination like "ctrl+b" or "alt+left",
@@ -1624,6 +1687,44 @@ mod tests {
         assert!(commands.parse("Background.").unwrap().presses_key());
         assert_eq!(commands.parse("Run it in the background."), None);
         assert_eq!(commands.parse("Broken."), None, "bad combos are dictation");
+    }
+
+    #[test]
+    fn escape_and_up_are_built_in_and_up_takes_a_count() {
+        let commands = over();
+        assert_eq!(commands.parse("Escape."), Some(Command::Keys("esc".into())));
+        assert_eq!(commands.parse("Up."), Some(Command::Keys("up".into())));
+        assert_eq!(commands.parse("up 3"), Some(Command::Keys("up*3".into())));
+        assert_eq!(
+            commands.parse("Up three."),
+            Some(Command::Keys("up*3".into()))
+        );
+        assert_eq!(commands.parse("up one"), Some(Command::Keys("up".into())));
+        assert_eq!(
+            commands.parse("up twenty"),
+            Some(Command::Keys("up*20".into()))
+        );
+        assert_eq!(commands.parse("up 21"), None);
+        assert_eq!(commands.parse("Up the hill."), None);
+        assert_eq!(commands.parse("escape velocity"), None);
+        assert!(key_sequence("up*3").is_some());
+    }
+
+    #[test]
+    fn configured_keys_override_and_remove_built_ins() {
+        let config: VoiceCommands =
+            toml::from_str("[keys]\nup = \"\"\nback = \"alt+left\"\nclear = \"ctrl+u*40\"\n")
+                .unwrap();
+        assert_eq!(config.keys.get("escape").map(String::as_str), Some("esc"));
+        assert!(!config.keys.contains_key("up"));
+        let mut commands = over();
+        commands.keys = config.keys;
+        assert_eq!(commands.parse("up"), None);
+        assert_eq!(
+            commands.parse("clear"),
+            Some(Command::Keys("ctrl+u*40".into()))
+        );
+        assert_eq!(commands.parse("clear two"), None, "sequences take no count");
     }
 
     #[test]
