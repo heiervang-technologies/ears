@@ -35,7 +35,10 @@ pub fn at_prompt(text: &str) -> Option<String> {
 /// `text` with a leading "tmux" as the ASR tends to write it ("tmax",
 /// "t max", "team-x", "T M U X") spelled right, a trailing sentence period
 /// dropped, and "tmux a" as "tmux attach". None if it does not start so.
-fn tmux(text: &str) -> Option<String> {
+/// How many of `words` (lowercase, no punctuation) at the start say "tmux"
+/// as the ASR tends to write it ("tmax", "t max", "team x", "T M A X"); 0
+/// if they do not.
+pub fn tmux_words(words: &[&str]) -> usize {
     const ONE: &[&str] = &[
         "tmux", "tmax", "tmox", "tmucks", "teamux", "timux", "temux", "teamx", "teemux",
     ];
@@ -44,6 +47,19 @@ fn tmux(text: &str) -> Option<String> {
         "team mux",
     ];
     const SPELLED: &[&str] = &["t m u x", "t m a x", "t e a m x"];
+    (1..=words.len().min(5))
+        .find(|&n| {
+            let said = words[..n].join(" ");
+            match n {
+                1 => ONE.contains(&said.as_str()),
+                2 => TWO.contains(&said.as_str()),
+                _ => SPELLED.contains(&said.as_str()),
+            }
+        })
+        .unwrap_or(0)
+}
+
+fn tmux(text: &str) -> Option<String> {
     // The name may come hyphenated ("team-x", "tmux-attach"): the first
     // word's hyphens part words; later words are arguments and keep theirs.
     let mut words: Vec<&str> = text.split_whitespace().collect();
@@ -51,22 +67,18 @@ fn tmux(text: &str) -> Option<String> {
         let first = words.remove(0);
         words.splice(0..0, first.split('-').filter(|w| !w.is_empty()));
     }
-    let key = |w: &str| {
-        w.trim_matches(|c: char| !c.is_alphanumeric())
-            .to_lowercase()
-    };
-    let name = (1..=words.len().min(5)).find(|&n| {
-        let said = words[..n]
-            .iter()
-            .map(|w| key(w))
-            .collect::<Vec<_>>()
-            .join(" ");
-        match n {
-            1 => ONE.contains(&said.as_str()),
-            2 => TWO.contains(&said.as_str()),
-            _ => SPELLED.contains(&said.as_str()),
-        }
-    })?;
+    let keys: Vec<String> = words
+        .iter()
+        .take(5)
+        .map(|w| {
+            w.trim_matches(|c: char| !c.is_alphanumeric())
+                .to_lowercase()
+        })
+        .collect();
+    let name = tmux_words(&keys.iter().map(String::as_str).collect::<Vec<_>>());
+    if name == 0 {
+        return None;
+    }
     words.drain(..name);
     let mut rest = words.join(" ");
     if rest.ends_with(['.', ',', '!', '?']) {
