@@ -1062,7 +1062,8 @@ pub struct ChantHearing {
 
 /// Lowercase words, punctuation and filler gone: "Press Enter." -> "press enter".
 pub fn plain(text: &str) -> String {
-    text.to_lowercase()
+    let cleaned: String = text
+        .to_lowercase()
         .chars()
         .map(|c| {
             if c.is_alphanumeric() || c == '\'' {
@@ -1071,11 +1072,17 @@ pub fn plain(text: &str) -> String {
                 ' '
             }
         })
-        .collect::<String>()
+        .collect();
+    let mut words = cleaned
         .split_whitespace()
         .filter(|w| !matches!(*w, "please" | "uh" | "um" | "erm"))
-        .collect::<Vec<_>>()
-        .join(" ")
+        .collect::<Vec<_>>();
+    // "tmax pane left", "team x pane left": every tmux action starts so.
+    let tmux = crate::bash::tmux_words(&words);
+    if tmux > 0 {
+        words.splice(..tmux, ["tmux"]);
+    }
+    words.join(" ")
 }
 
 impl Router {
@@ -1544,6 +1551,19 @@ impl CommandMode {
         if let Err(e) = self.voice.save(&self.paths.voice) {
             tracing::warn!("Cannot save command anchors: {}", e);
         }
+    }
+}
+
+#[cfg(test)]
+mod plain_tests {
+    #[test]
+    fn misheard_tmux_is_tmux() {
+        assert_eq!(super::plain("Tmax pane left."), "tmux pane left");
+        assert_eq!(super::plain("team-x focus right"), "tmux focus right");
+        assert_eq!(super::plain("T max split"), "tmux split");
+        assert_eq!(super::plain("T M A X left"), "tmux left");
+        assert_eq!(super::plain("team meeting"), "team meeting");
+        assert_eq!(super::plain("tmux pane left"), "tmux pane left");
     }
 }
 
