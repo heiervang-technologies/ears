@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# Waybar custom module for ears ASR status
+# Returns JSON: {"text", "tooltip", "class"}
+# Receives SIGRTMIN+9 from ears on state changes
+
+STATE_FILE="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/ears/state"
+state=$(cat "$STATE_FILE" 2>/dev/null || echo "off")
+
+case "$state" in
+    recording)
+        echo '{"text":"REC","tooltip":"Recording...","class":"recording"}'
+        ;;
+    transcribing)
+        echo '{"text":"transcribing","tooltip":"Transcribing...","class":"transcribing"}'
+        ;;
+    vad_active)
+        echo '{"text":" VAD","tooltip":"VAD listening","class":"vad"}'
+        ;;
+    idle)
+        echo '{"text":"","tooltip":"Ears ready","class":"idle"}'
+        ;;
+    *)
+        echo '{"text":"","tooltip":"Ears off","class":"off"}'
+        ;;
+esac

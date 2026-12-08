@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# ears-window — window moves and sizes for ears command mode.
+#
+#   ears-window move l|r|u|d     tiled: swap that way; floating: nudge it
+#   ears-window size taller|shorter|wider|narrower
+#   ears-window group            toggle the active window's group (super+g)
+#   ears-window explode          take every window out of the active group
+set -uo pipefail
+step="${EARS_WINDOW_STEP:-120}"
+active() { hyprctl activewindow -j; }
+case "${1:-}" in
+  move)
+    if [ "$(active | jq -r .floating)" = true ]; then
+      case "${2:-}" in
+        l) hyprctl dispatch moveactive -- "-$step" 0 ;;
+        r) hyprctl dispatch moveactive "$step" 0 ;;
+        u) hyprctl dispatch moveactive -- 0 "-$step" ;;
+        d) hyprctl dispatch moveactive 0 "$step" ;;
+        *) exit 2 ;;
+      esac
+    else
+      hyprctl dispatch movewindow "${2:?l|r|u|d}"
+    fi ;;
+  size)
+    case "${2:-}" in
+      taller) hyprctl dispatch resizeactive 0 "$step" ;;
+      shorter) hyprctl dispatch resizeactive -- 0 "-$step" ;;
+      wider) hyprctl dispatch resizeactive "$step" 0 ;;
+      narrower) hyprctl dispatch resizeactive -- "-$step" 0 ;;
+      *) exit 2 ;;
+    esac ;;
+  group) hyprctl dispatch togglegroup ;;
+  explode)
+    # moveoutofgroup takes the active one out; the group's next window
+    # becomes active, so repeat until it stands alone.
+    for _ in $(seq 32); do
+      [ "$(active | jq '.grouped | length')" -gt 1 ] || break
+      hyprctl dispatch moveoutofgroup >/dev/null
+    done ;;
+  *) sed -n '2,8p' "$0"; exit 2 ;;
+esac

@@ -1,0 +1,245 @@
+#!/usr/bin/env python3
+"""ears-call-agent — call an agent on this machine by name or description.
+
+Usage: ears-call-agent [WORDS...]     ("moon", "the one fixing TTS", "")
+       ears-call-agent --rank WORDS  (print the ranking, call nobody)
+
+Ears command mode: "call X", "call clanker X", "call agent X" (rest action).
+The agents are `director list --tsv` (this machine, not offline). Ranked
+fast, then reranked:
+
+  1. name: the words against each agent's name, persona and session, as
+     spelled and as they sound (ASR hears "fraser" for phraser);
+  2. meaning: embeddinggemma2 (the command-mode embedding server) between
+     the words and "name: task, in dir";
+  3. rerank the leaders by what is on their screen now (last pane lines),
+     so "the one fixing the freeze" finds the agent doing it.
+
+One obvious target is called at once (talking-stick transfer --dial: the
+holocall line, the agent holds the stick). Otherwise the leaders go on a
+haios-ui card to pick by voice or tap. No words: the card lists the agents
+that are waiting for you first.
+"""
+import difflib
+import json
+import math
+import os
+import re
+import subprocess
+import sys
+import tomllib
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+HUI = os.environ.get("HAIOS_UI_BIN", str(Path.home() / "worktrees/haios-ui-progress/overlay/bin/haios-ui"))
+FILLER = {"clanker", "agent", "the", "a", "an", "to", "please", "up", "on", "with", "me"}
+NAME_SURE = 0.86      # a name this close is the one meant...
+NAME_GAP = 0.15       # ...when the next is this much further
+SCORE_SURE = 0.62     # otherwise the combined score must clear this
+SCORE_GAP = 0.12      # and lead by this
+SHOW = 4              # leaders on the card
+
+
+def sh(*cmd, timeout=10):
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout).stdout
+
+
+def agents():
+    out = []
+    for line in sh("director", "list", "--tsv").splitlines():
+        f = line.split("\t")
+        if len(f) < 11 or f[7] == "offline":
+            continue
+        pane, session, name, harness, persona, d, _, status, title = f[:9]
+        title = re.sub(r"^[^\w]+", "", title).strip()
+        out.append(dict(pane=pane, session=session, name=name, harness=harness, persona=persona,
+                        dir=d, status=status, title=title))
+    return out
+
+
+def sound(s):
+    """A rough sounds-like key: what ASR spellings of one name share."""
+    s = re.sub(r"[^a-z]", "", s.lower())
+    for a, b in (("ph", "f"), ("ck", "k"), ("qu", "kw"), ("x", "ks"), ("c", "k"), ("z", "s"),
+                 ("y", "i"), ("w", "v"), ("dg", "j"), ("th", "t")):
+        s = s.replace(a, b)
+    s = re.sub(r"(.)\1+", r"\1", s)
+    return s[:1] + re.sub(r"[aeiou]", "", s[1:])
+
+
+def name_score(words, a):
+    toks = [t for t in re.findall(r"[a-z0-9]+", words.lower()) if t not in FILLER]
+    if not toks:
+        return 0.0
+    q = " ".join(toks)
+    best = 0.0
+    for key in {a["name"], a["persona"], a["session"]}:
+        k = key.lower().strip()
+        if not k or k == "-":
+            continue
+        parts = re.findall(r"[a-z0-9]+", k)
+        cands = [difflib.SequenceMatcher(None, q, k).ratio()]
+        for t in toks:
+            for p in parts:
+                if len(p) < 3:
+                    continue
+                cands.append(difflib.SequenceMatcher(None, t, p).ratio() * (1 if len(parts) == 1 else 0.9))
+                if len(t) >= 3 and sound(t) == sound(p):
+                    cands.append(0.92 if len(parts) == 1 else 0.85)
+        best = max(best, *cands)
+    return best
+
+
+def embed_server():
+    try:
+        cfg = tomllib.loads((Path.home() / ".config/ears/actions.toml").read_text())
+        return cfg.get("server", "http://localhost:30201").rstrip("/")
+    except (OSError, ValueError):
+        return "http://localhost:30201"
+
+
+def embed(server, text):
+    req = urllib.request.Request(f"{server}/embeddings", method="POST",
+                                 data=json.dumps({"content": text}).encode(),
+                                 headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=5) as r:
+        v = json.load(r)
+    v = v[0] if isinstance(v, list) else v["data"][0]
+    v = v["embedding"]
+    if v and isinstance(v[0], list):
+        v = v[0]
+    n = math.sqrt(sum(x * x for x in v)) or 1.0
+    return [x / n for x in v]
+
+
+def cos(a, b):
+    return sum(x * y for x, y in zip(a, b))
+
+
+def screen(pane):
+    """What the agent shows now: its last lines, chrome and blanks gone."""
+    lines = sh("tmux", "capture-pane", "-p", "-t", pane, "-S", "-80").splitlines()
+    keep = [l.strip() for l in lines if l.strip() and not re.match(r"^[\s─━═│|>❯⏵·•*\-_=]+$", l.strip())
+            and "bypass permissions" not in l and not re.match(r"^\s*ctx\b", l.strip())]
+    return " ".join(keep)[-1500:]
+
+
+def rank(words, ags):
+    server = embed_server()
+    q = " ".join(t for t in re.findall(r"\S+", words) if t.lower() not in FILLER)
+    for a in ags:
+        a["by_name"] = name_score(words, a)
+    try:
+        with ThreadPoolExecutor(16) as ex:
+            qv = embed(server, "task: search result | query: " + q)
+            docs = list(ex.map(lambda a: embed(server, f"title: {a['name']} | text: {a['name']}: {a['title']}, "
+                                                       f"working in {a['dir']}"), ags))
+        sims = [cos(qv, d) for d in docs]
+        # cosines bunch together: what counts is how far one stands out here
+        mu = sum(sims) / len(sims)
+        sd = math.sqrt(sum((s - mu) ** 2 for s in sims) / len(sims)) or 1.0
+        for a, s in zip(ags, sims):
+            a["by_meaning"] = 1 / (1 + math.exp(-(s - mu) / sd * 1.3))
+        lead = sorted(ags, key=lambda a: -max(a["by_name"], a["by_meaning"]))[:6]
+        with ThreadPoolExecutor(8) as ex:
+            now = list(ex.map(lambda a: embed(server, f"title: none | text: {screen(a['pane'])}"), lead))
+        nsims = [cos(qv, d) for d in now]
+        mu2 = sum(nsims) / len(nsims)
+        sd2 = math.sqrt(sum((s - mu2) ** 2 for s in nsims) / len(nsims)) or 1.0
+        for a, s in zip(lead, nsims):
+            a["by_screen"] = 1 / (1 + math.exp(-(s - mu2) / sd2 * 1.3))
+    except OSError as e:
+        print(f"ears-call-agent: no embeddings ({e}), by name only", file=sys.stderr)
+    for a in ags:
+        meaning = 0.6 * a.get("by_meaning", 0) + 0.4 * a.get("by_screen", a.get("by_meaning", 0))
+        a["score"] = round(max(a["by_name"], 0.35 * a["by_name"] + 0.65 * meaning), 3)
+    return sorted(ags, key=lambda a: -a["score"])
+
+
+def obvious(ranked):
+    if not ranked:
+        return None
+    if len(ranked) == 1:
+        return ranked[0]
+    byname = sorted(ranked, key=lambda a: -a["by_name"])
+    if byname[0]["by_name"] >= NAME_SURE and byname[0]["by_name"] - byname[1]["by_name"] >= NAME_GAP:
+        return byname[0]
+    if ranked[0]["score"] >= SCORE_SURE and ranked[0]["score"] - ranked[1]["score"] >= SCORE_GAP:
+        return ranked[0]
+    return None
+
+
+def spoken(a):
+    """A name to say: the agent's own if short, else its persona or session."""
+    for n in (a["name"], a["persona"], a["session"]):
+        if n and n != "-" and len(n.split()) <= 2 and len(n) <= 24:
+            return n
+    return a["session"]
+
+
+def label(a):
+    n = spoken(a)
+    t = a["title"] if a["title"] and a["title"].lower() != n.lower() else a["dir"]
+    return f"{n} · {t[:38]}"
+
+
+def pick(cands, words):
+    was_command = sh("ears", "command", "status").strip() == "command:on"
+    sh("ears", "command", "off")   # so the card hears the answer
+    labels = [label(a) for a in cands]
+    title = f'Call who? "{words}"' if words else "Call who?"
+    try:
+        choice = sh(HUI, "ask", title, "--body", "Say a name, or tap.", "--choose", *labels, "Cancel",
+                    "--anchor", "corner", "--state", "listening", "--voice", "--timeout", "30",
+                    timeout=40).strip()
+    except subprocess.TimeoutExpired:
+        choice = ""
+    for a, l in zip(cands, labels):
+        if choice == l:
+            return a
+    if was_command:
+        sh("ears", "command", "on")
+    return None
+
+
+def call(a):
+    print(f"calling {spoken(a)} ({a['pane']})")
+    subprocess.run(["talking-stick", "transfer", "--dial", a["pane"]])
+
+
+def main():
+    args = sys.argv[1:]
+    dry = args[:1] == ["--rank"]
+    words = " ".join(args[1:] if dry else args).strip()
+    ags = agents()
+    if not ags:
+        print("ears-call-agent: no agents running here", file=sys.stderr)
+        return 1
+    stripped = " ".join(t for t in words.split() if t.lower() not in FILLER)
+    if not stripped:   # "call agent": who is waiting for you first
+        order = {"waiting": 0, "idle": 1, "working": 2, "rate-limited": 3}
+        ranked = sorted(ags, key=lambda a: order.get(a["status"], 9))
+        for a in ranked:
+            a["score"] = a["by_name"] = 0.0
+        target = None
+    else:
+        ranked = rank(words, ags)
+        target = obvious(ranked)
+    if dry:
+        for a in ranked[:8]:
+            print(f"{a['score']:.2f}  name {a['by_name']:.2f}  meaning {a.get('by_meaning', 0):.2f}  "
+                  f"screen {a.get('by_screen', 0):.2f}  {a['pane']:>4} {label(a)}")
+        print("->", target["name"] if target else "pick")
+        return 0
+    if target is None:
+        target = pick(ranked[:SHOW], stripped)
+    if target is None:
+        print("nobody called")
+        return 1
+    call(target)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,13 @@
+[Unit]
+Description=Echo-cancelled mic for ears (ears_aec_mic)
+After=pipewire.service pipewire-session-manager.service
+BindsTo=pipewire.service
+
+[Service]
+# The conf goes to ~/.config/pipewire/ears-echo-cancel.conf.
+ExecStart=/usr/bin/pipewire -c ears-echo-cancel.conf
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=pipewire.service

@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# Pause everything that is playing: MPRIS players (browser, spotify, ...)
+# and mpv instances with an IPC socket (music-play, mpvpaper).
+playerctl -a pause 2>/dev/null
+for s in "${XDG_RUNTIME_DIR:-/tmp}/music-play.sock" /tmp/mpvpaper-socket; do
+    [ -S "$s" ] && echo '{"command":["set_property","pause",true]}' | socat - "$s" >/dev/null 2>&1
+done
+exit 0
