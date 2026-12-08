@@ -1,0 +1,66 @@
+#!/usr/bin/env python3
+"""ears-focus WORDS: focus by place, else by name.
+
+  ears-focus middle screen      the monitor in the middle (also: center)
+  ears-focus top | bottom       the top / bottom monitor ("screen" optional)
+  ears-focus leftmost screen    the left / right monitor, when "screen" is said
+  ears-focus leftmost           the leftmost window on this workspace
+  ears-focus rightmost window   ... top window, bottom window likewise
+  ears-focus ears-dev           anything else: voice-nav focus (agent, app, title)
+
+Exit 0 if it acted, 1 if nothing matched (voice-cmd then types the words).
+Places go to ears-motion (monitor / focus); names to voice-nav.
+"""
+import os, re, sys
+
+SCREEN = {"screen", "screens", "monitor", "display"}
+WINDOW = {"window", "windows"}
+PLACE = {
+    "middle": "middle", "center": "middle", "centre": "middle", "central": "middle",
+    "top": "top", "topmost": "top", "upper": "top", "uppermost": "top",
+    "bottom": "bottom", "bottommost": "bottom", "lower": "bottom", "lowest": "bottom",
+    "leftmost": "left", "rightmost": "right",
+}
+FILLER = {"on", "the", "to", "most", "far", "one"}
+
+
+def place_of(words):
+    """(place, kind) or None. kind: 'screen' | 'window'."""
+    ws = list(words)
+    # "left most", "far left", "right most" -> leftmost / rightmost
+    for side in ("left", "right"):
+        if side in ws and ({"most", "far"} & set(ws)):
+            ws = [f"{side}most" if w == side else w for w in ws]
+    place = next((PLACE[w] for w in ws if w in PLACE), None)
+    if not place:
+        return None
+    rest = [w for w in ws if w not in PLACE and w not in FILLER and w not in SCREEN | WINDOW]
+    if rest:  # "focus top hat": a name, not a place
+        return None
+    if SCREEN & set(ws):
+        kind = "screen"
+    elif WINDOW & set(ws):
+        kind = "window"
+    else:  # bare: sides are windows, the rest screens (monitors stack vertically here)
+        kind = "window" if place in ("left", "right") else "screen"
+    return place, kind
+
+
+def main():
+    said = " ".join(sys.argv[1:])
+    words = re.sub(r"[^a-z0-9]+", " ", said.lower()).split()
+    if not words:
+        print(__doc__, file=sys.stderr)
+        return 2
+    found = place_of(words)
+    if found:
+        place, kind = found
+        # ears-motion knows where screens and windows sit (headless ones skipped)
+        if kind == "window":
+            place = {"left": "leftmost", "right": "rightmost"}.get(place, place)
+        os.execvp("ears-motion", ["ears-motion", "monitor" if kind == "screen" else "focus", place])
+    os.execvp("voice-nav", ["voice-nav", "focus", said])
+
+
+if __name__ == "__main__":
+    sys.exit(main())

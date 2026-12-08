@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# ears-chant-agent — the escape hatch of ears command and chant mode: hand
+# what was meant to an agent when no command is right for it.
+#
+#   ears-chant-agent "WHAT YOU MEANT"
+#
+# Said as "agent ..." (or "send to agent ..."); "agent" alone hands over the
+# last words that fired nothing. Goes to the director agent $EARS_AGENT
+# (default os-agent) if it runs, else starts it headless in ~/os-agent. The
+# agent does it if it is clear and safe, asks with `say` if not, and may add
+# an action to ~/.config/ears/actions.toml so next time it is a command.
+set -uo pipefail
+
+intent="$*"
+[[ -n "${intent// /}" ]] || { echo "ears-chant-agent: nothing to hand over" >&2; exit 2; }
+target="${EARS_AGENT:-os-agent}"
+body="ears: ${EARS_USER_NAME:-the user} said \"$intent\" in voice command mode and no command matched. Do what they mean on this desktop if it is clear and safe; if not, ask them with say, briefly. If they are likely to say it again, add an action for it to ~/.config/ears/actions.toml (format in its header; outside the generated hyprland block) so next time it is a command."
+
+if director resolve "$target" >/dev/null 2>&1; then
+  director send "$target" "$body" >/dev/null 2>&1
+else
+  director session "$target" -d "$HOME/os-agent" --headless \
+    --description "OS agent: does what ears voice commands could not" -p "$body" >/dev/null 2>&1
+fi
+status=$?
+notify-send -a ears -t 4000 "To $target" "$intent" 2>/dev/null
+exit "$status"

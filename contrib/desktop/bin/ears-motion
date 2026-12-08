@@ -1,0 +1,154 @@
+#!/usr/bin/env bash
+# ears-motion — the moving parts of ears command mode (~/.config/ears/actions.toml)
+#
+#   ears-motion scroll up|down [NOTCHES]   a burst of wheel notches (default 5)
+#   ears-motion autoscroll up|down         keep scrolling until stop
+#   ears-motion pan up|down|left|right     keep moving the pointer (and with it a
+#                                          zoomed view) until stop
+#   ears-motion top|bottom                 scroll to the top / bottom of the window
+#   ears-motion zoom in|out|reset          the Hyprland magnifier (cursor:zoom_factor)
+#   ears-motion monitor left|right|top|bottom|middle|main
+#                                          focus a monitor by where it sits;
+#                                          main = the one with the most pixels
+#   ears-motion focus left|right|up|down|leftmost|rightmost|top|bottom
+#                                          focus a window on this screen by where
+#                                          it sits; never crosses to another monitor
+#   ears-motion stop                       end any ongoing motion
+#   ears-motion halt                       stop, reset zoom, release held keys and buttons
+#
+# One motion runs at a time: starting one ends the last. Its pid is kept in
+# $XDG_RUNTIME_DIR/ears-motion.pid. Motions give up on their own after
+# EARS_MOTION_MAX seconds (default 60), in case stop is never heard, and as
+# soon as ears leaves command mode when command mode started them.
+set -uo pipefail
+
+PIDFILE="${XDG_RUNTIME_DIR:-/tmp}/ears-motion.pid"
+MAX="${EARS_MOTION_MAX:-60}"
+
+die() { echo "ears-motion: $*" >&2; exit 2; }
+
+stop() {
+  local pid; pid="$(cat "$PIDFILE" 2>/dev/null)"
+  rm -f "$PIDFILE"
+  [[ "$pid" =~ ^[0-9]+$ ]] && kill -- "-$pid" 2>/dev/null || { [[ "$pid" =~ ^[0-9]+$ ]] && kill "$pid" 2>/dev/null; }
+  return 0
+}
+
+# run CMD... in a loop, in its own process group, until stopped or MAX seconds.
+# Started from command mode, it also ends when command mode does: outside it,
+# "stop" is dictated, not obeyed.
+motion() {
+  stop
+  local mode="${XDG_RUNTIME_DIR:-/tmp}/ears/vad.command"
+  [[ -e "$mode" ]] || mode=""
+  setsid bash -c '
+    end=$((SECONDS + $1)) mode="$2"; shift 2
+    while (( SECONDS < end )); do
+      [[ -z "$mode" || -e "$mode" ]] || exit
+      "$@" || exit; sleep 0.03
+    done
+  ' _ "$MAX" "$mode" "$@" >/dev/null 2>&1 < /dev/null &
+  echo $! > "$PIDFILE"
+}
+
+wheel() { ydotool mousemove -w -- 0 "$1" >/dev/null 2>&1; }   # +1 = up, -1 = down
+
+zoom_factor() { hyprctl getoption cursor:zoom_factor -j | jq -r '.float'; }
+
+case "${1:-}" in
+  scroll)
+    n="${3:-5}"; [[ "$n" =~ ^[0-9]+$ ]] || die "notches must be a number"
+    case "${2:-}" in up) d=1 ;; down) d=-1 ;; *) die "scroll up|down" ;; esac
+    stop
+    for ((i = 0; i < n; i++)); do wheel "$d"; sleep 0.02; done ;;
+  autoscroll)
+    case "${2:-}" in up) motion ydotool mousemove -w -- 0 1 ;; down) motion ydotool mousemove -w -- 0 -1 ;;
+      *) die "autoscroll up|down" ;; esac ;;
+  pan)
+    s="${EARS_MOTION_PAN:-8}"
+    case "${2:-}" in
+      up) motion ydotool mousemove -- 0 "-$s" ;;
+      down) motion ydotool mousemove -- 0 "$s" ;;
+      left) motion ydotool mousemove -- "-$s" 0 ;;
+      right) motion ydotool mousemove -- "$s" 0 ;;
+      *) die "pan up|down|left|right" ;;
+    esac ;;
+  top|bottom)
+    stop
+    # terminals keep their scrollback on shift+home/end; everything else ctrl+home/end
+    class="$(hyprctl activewindow -j | jq -r '.class // ""')"
+    case "$class" in
+      Alacritty|*alacritty*|kitty|foot|com.mitchellh.ghostty) mod=SHIFT ;;
+      *) mod=CTRL ;;
+    esac
+    key=$([[ "$1" == top ]] && echo Home || echo End)
+    hyprctl dispatch sendshortcut "$mod, $key, activewindow" >/dev/null ;;
+  zoom)
+    f="$(zoom_factor)"
+    case "${2:-}" in
+      in) n="$(awk -v f="$f" 'BEGIN { print f + 0.5 }')" ;;
+      out) n="$(awk -v f="$f" 'BEGIN { n = f - 0.5; print (n < 1 ? 1 : n) }')" ;;
+      reset) n=1 ;;
+      *) die "zoom in|out|reset" ;;
+    esac
+    hyprctl keyword cursor:zoom_factor "$n" >/dev/null ;;
+  monitor)
+    # logical size (rotated monitors swap width and height), then compare centres
+    # headless outputs (no make: a film or virtual screen) are not places
+    mons="$(hyprctl monitors -j | jq '[.[] | select((.make // "") != "" and (.disabled | not)) | (if (.transform % 2) == 1 then {w: .height, h: .width} else {w: .width, h: .height} end) as $s
+      | . + {cx: (.x + $s.w / .scale / 2), cy: (.y + $s.h / .scale / 2)}]')"
+    case "${2:-}" in
+      left) name="$(jq -r 'min_by(.cx) | .name' <<<"$mons")" ;;
+      right) name="$(jq -r 'max_by(.cx) | .name' <<<"$mons")" ;;
+      top) name="$(jq -r 'min_by(.cy) | .name' <<<"$mons")" ;;
+      bottom) name="$(jq -r 'max_by(.cy) | .name' <<<"$mons")" ;;
+      middle) # nearest the centre of all screens together
+        name="$(jq -r '((map(.cx) | (min + max) / 2) as $x | (map(.cy) | (min + max) / 2) as $y
+          | min_by((.cx - $x) * (.cx - $x) + (.cy - $y) * (.cy - $y)) | .name)' <<<"$mons")" ;;
+      main) name="${EARS_MAIN_MONITOR:-$(jq -r 'max_by(.width * .height) | .name' <<<"$mons")}" ;;
+      *) die "monitor left|right|top|bottom|middle|main" ;;
+    esac
+    hyprctl dispatch focusmonitor "$name" >/dev/null ;;
+  focus)
+    # the nearest window that way, or the outermost one, on this screen only:
+    # unlike movefocus, an edge is the end (it never jumps to the next monitor)
+    case "${2:-}" in left|right|up|down|leftmost|rightmost|top|bottom) ;;
+      *) die "focus left|right|up|down|leftmost|rightmost|top|bottom" ;; esac
+    aw="$(hyprctl activewindow -j)"
+    ws="$(jq -r '.workspace.id // empty' <<<"$aw" 2>/dev/null)"
+    [[ -n "$ws" ]] || ws="$(hyprctl activeworkspace -j | jq -r '.id')"
+    addr="$(hyprctl clients -j | jq -r --argjson ws "$ws" --arg me "$(jq -r '.address // ""' <<<"$aw" 2>/dev/null)" --arg dir "$2" '
+      def abs: if . < 0 then -. else . end;
+      [.[] | select(.workspace.id == $ws and .mapped and (.hidden | not))
+        | {a: .address, l: .at[0], t: .at[1], r: (.at[0] + .size[0]), b: (.at[1] + .size[1]),
+           cx: (.at[0] + .size[0] / 2), cy: (.at[1] + .size[1] / 2)}] as $all
+      | ($all | map(select(.a == $me)) | first) as $m
+      | ($all | map(select(.a != $me))) as $o
+      | if ($all | length) == 0 then empty
+        elif $dir == "leftmost" then $all | sort_by([.l, ((.cy - ($m.cy // 0)) | abs)]) | first
+        elif $dir == "rightmost" then $all | sort_by([-.r, ((.cy - ($m.cy // 0)) | abs)]) | first
+        elif $dir == "top" then $all | sort_by([.t, ((.cx - ($m.cx // 0)) | abs)]) | first
+        elif $dir == "bottom" then $all | sort_by([-.b, ((.cx - ($m.cx // 0)) | abs)]) | first
+        elif $m == null then $all | first
+        else
+          # beside it that way (gaps allowed), else just its centre that way;
+          # nearest first, sideways offset counting half
+          (if $dir == "left" then [$o[] | select(.cx < $m.cx) | . + {gap: ($m.l - .r), off: ((.cy - $m.cy) | abs), past: (.r > $m.l + 30)}]
+           elif $dir == "right" then [$o[] | select(.cx > $m.cx) | . + {gap: (.l - $m.r), off: ((.cy - $m.cy) | abs), past: (.l < $m.r - 30)}]
+           elif $dir == "up" then [$o[] | select(.cy < $m.cy) | . + {gap: ($m.t - .b), off: ((.cx - $m.cx) | abs), past: (.b > $m.t + 30)}]
+           else [$o[] | select(.cy > $m.cy) | . + {gap: (.t - $m.b), off: ((.cx - $m.cx) | abs), past: (.t < $m.b - 30)}] end)
+          | sort_by([.past, (.gap + .off / 2)]) | first // empty
+        end
+      | .a // empty')"
+    [[ -n "$addr" ]] || { echo "ears-motion: no window $2 of this one on this screen" >&2; exit 1; }
+    [[ "$addr" == "$(jq -r '.address // ""' <<<"$aw" 2>/dev/null)" ]] && exit 0   # already the outermost
+    hyprctl dispatch focuswindow "address:$addr" >/dev/null ;;
+  stop) stop ;;
+  halt)
+    stop
+    hyprctl keyword cursor:zoom_factor 1 >/dev/null
+    # release anything a combo or a drag may have left held: shift ctrl alt super, then the buttons
+    ydotool key 42:0 54:0 29:0 97:0 56:0 100:0 125:0 126:0 >/dev/null 2>&1
+    ydotool click 0x80 0x81 0x82 >/dev/null 2>&1 ;;
+  *) sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+esac
