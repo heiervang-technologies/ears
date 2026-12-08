@@ -9,6 +9,7 @@
 //! | yellow                                 | stick mode    | the talking stick: typing off, stick listens |
 //! | purple, violet                         | command mode  | command mode: routed to actions by embedding |
 //! | pink, magenta, vision, look            | vision mode   | vision mode: what is said is found on screen (`ears look`) |
+//! | dev (mode), developer mode, bug report, feature request | dev mode | green and purple: a letter to the ears repo, filed as an issue (`ears-dev`) |
 //! | (agents only: talking-stick grab)      | call mode     | green: an agent is calling                  |
 //! | (agents only: `ears decide`)           | decision mode | red: a decision (reply) is open             |
 //!
@@ -34,6 +35,8 @@ pub enum Colour {
     Yellow,
     Purple,
     Pink,
+    /// Dev mode: green and purple on the LED.
+    Dev,
 }
 
 impl Colour {
@@ -45,6 +48,8 @@ impl Colour {
         match said.as_str() {
             "passive" | "passive mode" => return Some(Self::Orange),
             "write mode" | "type mode" | "typing" | "typing mode" => return Some(Self::Blue),
+            "developer mode" | "development mode" | "bug report" | "report a bug"
+            | "feature request" | "request a feature" => return Some(Self::Dev),
             _ => {}
         }
         let word = said.strip_suffix(" mode").unwrap_or(&said);
@@ -54,6 +59,7 @@ impl Colour {
             "yellow" => Some(Self::Yellow),
             "purple" | "violet" => Some(Self::Purple),
             "pink" | "magenta" | "vision" | "look" => Some(Self::Pink),
+            "dev" => Some(Self::Dev),
             _ => None,
         }
     }
@@ -65,6 +71,7 @@ impl Colour {
             Self::Yellow => "yellow",
             Self::Purple => "purple",
             Self::Pink => "pink",
+            Self::Dev => "dev",
         }
     }
 
@@ -77,6 +84,7 @@ impl Colour {
             Self::Yellow => "stick mode",
             Self::Purple => "command mode",
             Self::Pink => "vision mode",
+            Self::Dev => "dev mode",
         }
     }
 
@@ -159,6 +167,26 @@ mod tests {
     }
 
     #[test]
+    fn dev_mode_words_alone() {
+        for said in [
+            "Dev mode.",
+            "dev",
+            "developer mode",
+            "Bug report.",
+            "feature request",
+        ] {
+            assert_eq!(Colour::parse(said), Some(Colour::Dev), "{said}");
+        }
+        for said in [
+            "a dev build",
+            "I wrote a bug report yesterday",
+            "the feature request form",
+        ] {
+            assert_eq!(Colour::parse(said), None, "{said}");
+        }
+    }
+
+    #[test]
     fn labels_parse_back() {
         for colour in [
             Colour::Orange,
@@ -166,6 +194,7 @@ mod tests {
             Colour::Yellow,
             Colour::Purple,
             Colour::Pink,
+            Colour::Dev,
         ] {
             assert_eq!(Colour::from_cli(colour.label()), Some(colour));
             assert_eq!(Colour::from_cli(colour.name()), Some(colour));

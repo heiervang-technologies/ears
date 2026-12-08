@@ -1,0 +1,462 @@
+#!/usr/bin/env python3
+"""ears-dev: the dev-mode letter, from voice to a GitHub issue on ears.
+
+ears runs it (dev mode, green and purple):
+
+  ears-dev start          dev mode on: open the letter window (a draft kept
+                          from last time is picked up again)
+  ears-dev heard TEXT     one finished utterance. Exit 0: added to the letter.
+                          Exit 10: an end word ("send", "done", "file it"...):
+                          the letter is filed in the background. Exit 11:
+                          cancelled ("cancel", "scrap that", "discard").
+  ears-dev leave          dev mode left another way: keep the draft, close
+                          the window
+  ears-dev status         print the state file
+
+"scratch that" / "undo that" drops the last sentence.
+
+Filing: `gh issue create` on heiervang-technologies/ears, labelled bug or
+enhancement by the words used. Then the ears agents at home (director agents
+working in ~/ht/ears; session "ears" first) get a nudge, and the window shows
+whether the agent picked it up or is busy with its own work.
+
+State: $XDG_RUNTIME_DIR/ears/dev.json (the window reads it). Drafts and filed
+letters: ~/.local/state/ears/dev/.
+EARS_DEV_DRY=1: no gh and no real send (issue #9999); agent states are still
+read from the real `director list`.
+"""
+import json, os, re, signal, subprocess, sys, tempfile, time
+
+REPO = os.environ.get("EARS_DEV_REPO", "heiervang-technologies/ears")
+HOME = os.path.expanduser("~")
+RUN = os.environ.get("EARS_DEV_RUN") or os.path.join(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}"), "ears")
+STATE = os.path.join(RUN, "dev.json")
+WINDOW_PID = os.path.join(RUN, "dev-window.pid")
+HERE = os.path.dirname(os.path.realpath(__file__))
+UI_LIB = os.path.join(HOME, ".local/share/hai-os/overlay/ui")
+COOK = os.path.join(HOME, ".cache/haios-ui/cook/ears-dev")
+AVATARS = os.path.join(HOME, "dotfiles/private/agents/avatars")
+DRY = os.environ.get("EARS_DEV_DRY") == "1"
+# a dry run keeps its letters out of the real drafts
+KEEP = os.path.join(RUN, "dev-dry") if DRY else os.path.join(HOME, ".local/state/ears/dev")
+DRAFT = os.path.join(KEEP, "draft.txt")
+EARS_DIR = os.path.realpath(os.path.join(HOME, "ht/ears"))
+WATCH_SECONDS = 90
+
+END = ["send it", "send this", "send", "sent", "enter", "entered", "enter it", "finished", "finish", "done", "submit", "file it", "that's it", "that is it"]
+CANCEL = ["cancel", "scrap that", "discard", "cancel that", "discard it"]
+UNDO = ["scratch that", "undo that"]
+# Said alone: empty the letter and keep dictating.
+CLEAR = ["clear", "clear all", "clear it", "clear that", "start over", "clear the letter"]
+# Anywhere in an utterance: a line break / a blank line in the letter.
+BREAK = re.compile(r"[\s,.;:]*\bnew (line|paragraph)\b[\s,.;:!?]*", re.I)
+BUGGY = re.compile(r"\b(bug|bugs|broken|breaks|error|errors|crash|crashes|crashed|fails|failed|failing|"
+                   r"doesn'?t work|does not work|not working|wrong|stuck|freezes|hangs)\b", re.I)
+
+
+# ---------------------------------------------------------------- state
+
+def load():
+    try:
+        with open(STATE) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def save(state):
+    os.makedirs(RUN, exist_ok=True)
+    state["updated"] = time.time()
+    fd, tmp = tempfile.mkstemp(dir=RUN, prefix=".dev.", suffix=".json")
+    with os.fdopen(fd, "w") as f:
+        json.dump(state, f)
+    os.replace(tmp, STATE)
+
+
+# The letter being filed in the background, by its start time: once a new
+# letter is started, the old one's filing no longer writes the state.
+OWNER = None
+
+
+def update(**kw):
+    s = load()
+    if OWNER is not None and s.get("started") != OWNER:
+        return s
+    s.update(kw)
+    save(s)
+    return s
+
+
+def keep_draft(text):
+    os.makedirs(KEEP, exist_ok=True)
+    tmp = DRAFT + ".tmp"
+    with open(tmp, "w") as f:
+        f.write(text)
+    os.replace(tmp, DRAFT)
+
+
+def read_draft():
+    try:
+        with open(DRAFT) as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+# ---------------------------------------------------------------- words
+
+def words(text):
+    return re.sub(r"[^a-z' ]+", " ", text.lower().replace("’", "'")).split()
+
+
+def trailing(text, phrases):
+    """(text without a trailing phrase, the phrase) or (text, None)."""
+    ws = words(text)
+    for p in sorted(phrases, key=len, reverse=True):
+        pw = p.split()
+        if len(ws) >= len(pw) and ws[-len(pw):] == pw:
+            # cut the same number of words off the original text
+            raw = text.split()
+            kept = " ".join(raw[:max(0, len(raw) - len(pw))])
+            return kept.rstrip(" ,;:-"), p
+    return text, None
+
+
+def tidy(text):
+    """Whitespace squeezed; no full stop forced on: a pause mid-sentence
+    is not the end of one."""
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def add(letter, piece):
+    """Append what was said; "new line" / "new paragraph" in it break the
+    line there."""
+    out = letter
+    for i, part in enumerate(BREAK.split(piece)):
+        if i % 2:  # the captured kind of break
+            out = out.rstrip(" ") + ("\n" if part.lower() == "line" else "\n\n")
+            continue
+        part = tidy(part)
+        if part:
+            fresh = not out.strip() or out.rstrip(" ").endswith(("\n", ".", "!", "?"))
+            part = part[:1].upper() + part[1:] if fresh else part
+            out = (out + part) if (not out or out.endswith("\n")) else f"{out} {part}"
+    return out.strip(" ")
+
+
+def drop_last_sentence(letter):
+    parts = re.split(r"(?<=[.!?])\s+", letter.strip())
+    return " ".join(parts[:-1])
+
+
+def title_of(letter):
+    first = re.split(r"(?<=[.!?])\s+", letter.strip(), maxsplit=1)[0].rstrip(".!? ")
+    if len(first) > 72:
+        first = first[:71].rsplit(" ", 1)[0].rstrip(",;: ") + "…"
+    return first or "Voice report from ears dev mode"
+
+
+def kind_of(letter):
+    return "bug" if BUGGY.search(letter) else "enhancement"
+
+
+# ---------------------------------------------------------------- window
+
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            return b"qs" in f.read()
+    except (OSError, ValueError):
+        return False
+
+
+def window_pid():
+    try:
+        pid = int(open(WINDOW_PID).read().strip())
+    except (OSError, ValueError):
+        return None
+    return pid if alive(pid) else None
+
+
+def cook():
+    """The scene in a cook dir that sees the haios-ui library."""
+    os.makedirs(COOK, exist_ok=True)
+    if os.path.isdir(UI_LIB):
+        for name in os.listdir(UI_LIB):
+            link = os.path.join(COOK, name)
+            if not os.path.lexists(link):
+                os.symlink(os.path.join(UI_LIB, name), link)
+    scene = os.path.join(COOK, "dev-window.qml")
+    src = os.path.join(HERE, "window.qml")
+    if os.path.lexists(scene) and os.path.realpath(scene) != os.path.realpath(src):
+        os.remove(scene)
+    if not os.path.lexists(scene):
+        os.symlink(src, scene)
+    return scene
+
+
+def open_window():
+    if window_pid():
+        return
+    scene = cook()
+    env = dict(os.environ, EARS_DEV_STATE=STATE, EARS_DEV_RUN=RUN)
+    log = open(os.path.join(COOK, "window.log"), "w")
+    p = subprocess.Popen(["timeout", "3600", "qs", "-p", scene], stdin=subprocess.DEVNULL,
+                         stdout=log, stderr=log, env=env, start_new_session=True)
+    with open(WINDOW_PID, "w") as f:
+        f.write(str(p.pid))
+
+
+def close_window(after=0.0):
+    pid = window_pid()
+    if not pid:
+        return
+    if after:
+        time.sleep(after)
+        if window_pid() != pid:
+            return
+        if load().get("state") == "drafting":  # a new letter took the window
+            return
+    try:
+        os.killpg(pid, signal.SIGTERM)
+    except OSError:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+    try:
+        os.remove(WINDOW_PID)
+    except OSError:
+        pass
+
+
+# ---------------------------------------------------------------- agents
+
+AGENT_RE = re.compile(r"^AGENT:\s*(.+?)\s*\((\d+) active")
+PANE_RE = re.compile(r"Pane:\s*(%\d+)\s+Session:\s*(\S+)\s+Harness:\s*(\S+)\s+Dir:\s*(\S+)\s+Status:\s*(\S+)\s+(\w+)\s*(\S*)")
+
+
+def ears_agents():
+    try:
+        out = subprocess.run(["director", "list"], capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    found, name, count = [], None, 1
+    for line in out.splitlines():
+        m = AGENT_RE.match(line.strip())
+        if m:
+            name, count = m.group(1), int(m.group(2))
+            continue
+        m = PANE_RE.search(line)
+        if not (m and name):
+            continue
+        pane, session, harness, d, _, status, since = m.groups()
+        if os.path.realpath(os.path.expanduser(d)) != EARS_DIR:
+            continue
+        found.append({
+            "name": name, "pane": pane, "session": session, "harness": harness,
+            # a shared name ("Claude Code") is not an address: the session is
+            "address": name if count == 1 else session,
+            "status": "busy" if status.startswith("work") else "idle",
+            "since": since,
+        })
+    found.sort(key=lambda a: (a["session"] != "ears", a["status"] == "busy"))
+    return found
+
+
+def avatar(agent):
+    for name in (agent["name"], agent["session"], "ears"):
+        for p in (f"{AVATARS}/{name}.png", f"{HOME}/casa/{name}/avatar.png", f"{AVATARS}/{name}.jpg"):
+            if os.path.isfile(p):
+                return p
+    return ""
+
+
+def initials(name):
+    parts = re.split(r"[-_ ]+", name)
+    return "".join(p[:1] for p in parts if p)[:2].upper() or "?"
+
+
+# ---------------------------------------------------------------- filing
+
+def file_issue(letter):
+    title, kind = title_of(letter), kind_of(letter)
+    update(state="filing", title=title, kind=kind, letter=letter, partial="")
+    body = f"{letter}\n\n---\nFiled by voice from ears dev mode."
+    if DRY:
+        time.sleep(1.5)
+        number, url = 9999, f"https://github.com/{REPO}/issues/9999"
+    else:
+        r = subprocess.run(["gh", "issue", "create", "-R", REPO, "--title", title,
+                            "--body", body, "--label", kind],
+                           capture_output=True, text=True, timeout=60)
+        url = r.stdout.strip().splitlines()[-1] if r.returncode == 0 and r.stdout.strip() else ""
+        m = re.search(r"/issues/(\d+)", url)
+        if not m:
+            raise RuntimeError((r.stderr or r.stdout or "gh issue create failed").strip()[:200])
+        number = int(m.group(1))
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    os.makedirs(KEEP, exist_ok=True)
+    with open(os.path.join(KEEP, f"filed-{stamp}-{number}.md"), "w") as f:
+        f.write(f"# {title}\n\n{body}\n\n{url}\n")
+    try:
+        os.remove(DRAFT)
+    except OSError:
+        pass
+    update(state="filed", number=number, url=url)
+    return number, url, title
+
+
+def notify(number, url, title):
+    agents = ears_agents()
+    if not agents:
+        update(state="no-agent", agent=None)
+        return
+    a = agents[0]
+    a["avatar"] = avatar(a)
+    a["initials"] = initials(a["name"])
+    was_busy = a["status"] == "busy"
+    update(state="notifying", agent=a)
+    time.sleep(1.2)  # let the issue fly
+    msg = f"re: new ears issue #{number}: {title} {url}. need: look when free."
+    if not DRY:
+        subprocess.run(["director", "send", a["address"], msg],
+                       capture_output=True, text=True, timeout=30)
+    # idle: it starts on it at once; busy: the message waits in its queue
+    # until its own turn ends (busy -> idle -> busy again on ours).
+    phase = "queued" if was_busy else "delivered"
+    a["status"] = "busy" if was_busy else "idle"
+    update(state=phase, agent=a)
+    seen_idle = False
+    end = time.time() + WATCH_SECONDS
+    while time.time() < end:
+        time.sleep(2)
+        now = next((x for x in ears_agents() if x["pane"] == a["pane"]), None)
+        if not now:
+            break
+        a["since"] = now["since"]
+        if now["status"] == "idle":
+            seen_idle = True
+        picked = now["status"] == "busy" and (not was_busy or seen_idle)
+        if DRY and time.time() > end - WATCH_SECONDS + (8 if was_busy else 3):
+            picked = True  # dry: pretend it took it
+        a["status"] = now["status"]
+        if picked:
+            update(state="reading", agent=a)
+            return
+        update(state=phase, agent=a)
+    update(state="unread" if phase == "queued" else "delivered", agent=a)
+
+
+def finish_in_background(letter):
+    global OWNER
+    if os.fork():
+        return
+    os.setsid()
+    if os.fork():
+        os._exit(0)
+    # let go of ears' pipes: it waits on the exit code only
+    null = os.open(os.devnull, os.O_RDWR)
+    for fd in (0, 1, 2):
+        os.dup2(null, fd)
+    OWNER = load().get("started")
+    try:
+        number, url, title = file_issue(letter)
+        notify(number, url, title)
+        update(done=True)
+        close_window(after=7.0)
+    except Exception as e:  # noqa: BLE001 - shown in the window, letter kept
+        keep_draft(letter)
+        update(state="failed", error=str(e)[:200])
+        close_window(after=12.0)
+    os._exit(0)
+
+
+# ---------------------------------------------------------------- commands
+
+def start():
+    letter = read_draft()
+    save({"state": "drafting", "letter": letter, "partial": "", "started": time.time(),
+          "repo": REPO, "dry": DRY})
+    open_window()
+    return 0
+
+
+def heard(text):
+    s = load()
+    if s.get("state") != "drafting":
+        start()
+        s = load()
+    letter = s.get("letter", "")
+    plain = " ".join(words(text))
+
+    if plain in CANCEL or trailing(text, CANCEL)[1]:
+        keep_draft("")
+        update(state="cancelled", letter="", partial="")
+        os.path.exists(DRAFT) and os.remove(DRAFT)
+        subprocess.Popen([sys.executable, os.path.realpath(__file__), "_close", "3"],
+                         start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return 11
+    if plain in CLEAR:
+        keep_draft("")
+        update(letter="", partial="")
+        return 0
+    if plain in UNDO or trailing(text, UNDO)[1]:
+        before, _ = trailing(text, UNDO)
+        letter = drop_last_sentence(add(letter, before) if plain not in UNDO else letter)
+        keep_draft(letter)
+        update(letter=letter, partial="")
+        return 0
+
+    body, end = trailing(text, END)
+    if plain in END:
+        body, end = "", plain
+    letter = add(letter, body)
+    if end:
+        if not letter.strip():
+            update(state="cancelled", letter="", partial="", error="nothing to send")
+            subprocess.Popen([sys.executable, os.path.realpath(__file__), "_close", "3"],
+                             start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return 11
+        keep_draft(letter)
+        update(letter=letter, partial="", state="filing", title=title_of(letter), kind=kind_of(letter))
+        finish_in_background(letter)
+        return 10
+    keep_draft(letter)
+    update(letter=letter, partial="")
+    return 0
+
+
+def leave():
+    s = load()
+    if s.get("state") == "drafting":
+        keep_draft(s.get("letter", ""))
+        update(state="left")
+        close_window()
+    return 0
+
+
+def main(argv):
+    if len(argv) < 2:
+        print(__doc__, file=sys.stderr)
+        return 2
+    cmd = argv[1]
+    if cmd == "start":
+        return start()
+    if cmd == "heard":
+        return heard(" ".join(argv[2:]))
+    if cmd == "leave":
+        return leave()
+    if cmd == "status":
+        print(json.dumps(load(), indent=1))
+        return 0
+    if cmd == "_close":
+        close_window(after=float(argv[2]) if len(argv) > 2 else 0)
+        return 0
+    print(__doc__, file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

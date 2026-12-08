@@ -206,6 +206,17 @@ fn builtins() -> Vec<Action> {
             &["yellow", "yellow mode"],
         ),
         a(
+            "dev",
+            Effect::Colour(crate::colour_mode::Colour::Dev),
+            &[
+                "dev mode",
+                "developer mode",
+                "bug report",
+                "report a bug",
+                "feature request",
+            ],
+        ),
+        a(
             "none",
             Effect::Nothing,
             &[

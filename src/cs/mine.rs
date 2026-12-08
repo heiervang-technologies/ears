@@ -240,7 +240,8 @@ pub fn transcript_line(ctx: &Context, transcript: &str) -> Option<Line> {
             None => (nearest_standby_phrase(ctx, &said) <= ctx.max_distance).then(|| line(&said)),
         },
         // Utterances go to `ears look` before commands are parsed.
-        ModeKind::Vision => None,
+        // So do dev mode's, to ears-dev: a letter, not commands.
+        ModeKind::Vision | ModeKind::Dev => None,
         // Command mode does not come here; treat it as dictation if it does.
         ModeKind::Dictation | ModeKind::Command => {
             dictation_line(ctx.commands, transcript, &said, run, mode)
