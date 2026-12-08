@@ -43,6 +43,7 @@ pub enum ModeKind {
     Standby,
     Command,
     Vision,
+    Dev,
 }
 
 /// Command mode's state while it is on. Sub-states of command mode go here,
@@ -74,6 +75,9 @@ pub enum Mode {
     Command(Box<CommandState>),
     /// Utterances go to `ears look`.
     Vision,
+    /// Utterances are a letter to the ears repo: a bug or a feature
+    /// request, written live and filed as an issue (`ears-dev`).
+    Dev,
 }
 
 impl Mode {
@@ -83,6 +87,7 @@ impl Mode {
             Mode::Standby => ModeKind::Standby,
             Mode::Command(_) => ModeKind::Command,
             Mode::Vision => ModeKind::Vision,
+            Mode::Dev => ModeKind::Dev,
         }
     }
 
@@ -96,6 +101,10 @@ impl Mode {
 
     pub fn is_vision(&self) -> bool {
         matches!(self, Mode::Vision)
+    }
+
+    pub fn is_dev(&self) -> bool {
+        matches!(self, Mode::Dev)
     }
 
     /// Command mode's state, while it is on.
@@ -159,6 +168,7 @@ impl ModeKind {
             ModeKind::Standby => "standby",
             ModeKind::Command => "command",
             ModeKind::Vision => "vision",
+            ModeKind::Dev => "dev",
         }
     }
 
@@ -170,6 +180,7 @@ impl ModeKind {
             ModeKind::Standby => "passive mode",
             ModeKind::Command => "command mode",
             ModeKind::Vision => "vision mode",
+            ModeKind::Dev => "dev mode",
         }
     }
 
@@ -211,6 +222,7 @@ impl ModeKind {
             Colour::Blue | Colour::Yellow => ModeKind::Dictation,
             Colour::Purple => ModeKind::Command,
             Colour::Pink => ModeKind::Vision,
+            Colour::Dev => ModeKind::Dev,
         }
     }
 
@@ -299,7 +311,7 @@ mod tests {
     use crate::colour_mode::Colour;
     use ModeKind::*;
 
-    const KINDS: [ModeKind; 4] = [Dictation, Standby, Command, Vision];
+    const KINDS: [ModeKind; 5] = [Dictation, Standby, Command, Vision, Dev];
 
     #[test]
     fn wake_transitions() {
@@ -317,6 +329,9 @@ mod tests {
             (Vision, Wake::Off, Standby),
             (Vision, Wake::On, Vision),
             (Vision, Wake::Toggle, Standby),
+            (Dev, Wake::Off, Standby),
+            (Dev, Wake::On, Dev),
+            (Dev, Wake::Toggle, Standby),
         ];
         for (from, wake, to) in table {
             assert_eq!(from.after_wake(wake), to, "{from:?} + {wake:?}");
@@ -331,6 +346,7 @@ mod tests {
             (Colour::Yellow, Dictation),
             (Colour::Purple, Command),
             (Colour::Pink, Vision),
+            (Colour::Dev, Dev),
         ];
         for (colour, to) in table {
             assert_eq!(ModeKind::of_colour(colour), to, "{colour:?}");

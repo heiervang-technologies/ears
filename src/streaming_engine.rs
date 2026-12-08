@@ -255,6 +255,12 @@ pub struct StreamingEngine {
     /// Pink is a mode only when `[vision] enabled`: otherwise "look" and
     /// "pink" are just words.
     vision_enabled: bool,
+    /// The dev mode helper ([`crate::dev`]): dev mode is a mode only with
+    /// one, otherwise "dev mode" and "bug report" are just words.
+    dev_command: Option<String>,
+    /// Dev mode ended because the helper said so (the letter went off or
+    /// was thrown away): its window still animates, so no `leave`.
+    dev_ended_by_helper: bool,
     /// Decisions asked by `ears decide` (the red mode); None until VAD sets
     /// a runtime dir.
     decisions: Option<crate::decide::Decisions>,
@@ -417,6 +423,8 @@ impl StreamingEngine {
             mode: crate::vad_mode::Mode::Dictation,
             mode_files: Default::default(),
             vision_enabled: false,
+            dev_command: None,
+            dev_ended_by_helper: false,
             subtitles: None,
             decisions: None,
             decision_vectors: None,
@@ -1383,8 +1391,8 @@ impl StreamingEngine {
             return Ok(());
         }
         // A colour said alone switches to the mode the LED shows in it.
-        if let Some(colour) = crate::colour_mode::Colour::parse(&transcript)
-            .filter(|c| *c != crate::colour_mode::Colour::Pink || self.vision_enabled)
+        if let Some(colour) =
+            crate::colour_mode::Colour::parse(&transcript).filter(|c| self.colour_available(*c))
         {
             let decided = Instant::now();
             self.subtitle_command(&transcript);
@@ -1440,6 +1448,10 @@ impl StreamingEngine {
 
         if self.mode.is_vision() {
             self.look(&transcript);
+            return Ok(());
+        }
+        if self.mode.is_dev() {
+            self.dev_heard(&transcript).await;
             return Ok(());
         }
 
@@ -2023,7 +2035,7 @@ impl StreamingEngine {
                 self.command_paths.is_some(),
             )),
             Mode::Command(state) => Some(state.mode.phrases()),
-            Mode::Standby | Mode::Vision => None,
+            Mode::Standby | Mode::Vision | Mode::Dev => None,
         }
         .filter(|p| !p.is_empty())
         .map(Arc::new);
@@ -2082,6 +2094,14 @@ impl StreamingEngine {
                 // A look still asking would take the next words as its answer.
                 self.stop_look();
                 info!("Vision mode off");
+            }
+            ModeKind::Dev => {
+                info!("Dev mode off");
+                if !std::mem::take(&mut self.dev_ended_by_helper) {
+                    if let Some(command) = &self.dev_command {
+                        crate::dev::spawn(command, "leave");
+                    }
+                }
             }
             ModeKind::Dictation | ModeKind::Standby => {}
         }
@@ -2545,6 +2565,21 @@ impl StreamingEngine {
         self.vision_enabled = enabled;
     }
 
+    /// Allow dev mode (green and purple) through this helper ([`crate::dev`]).
+    pub fn set_dev_command(&mut self, command: Option<String>) {
+        self.dev_command = command;
+    }
+
+    /// Whether `colour` is a mode here: pink and dev only when switched on.
+    fn colour_available(&self, colour: crate::colour_mode::Colour) -> bool {
+        use crate::colour_mode::Colour;
+        match colour {
+            Colour::Pink => self.vision_enabled,
+            Colour::Dev => self.dev_command.is_some(),
+            _ => true,
+        }
+    }
+
     /// Write live subtitles to `state_dir` while they are on
     /// ([`crate::subtitles`]); `on` turns them on now (config `subtitles`).
     pub fn set_subtitles_dir(
@@ -2577,7 +2612,7 @@ impl StreamingEngine {
         match self.mode.kind() {
             ModeKind::Standby => Mode::Standby,
             ModeKind::Command => Mode::Command,
-            ModeKind::Dictation | ModeKind::Vision => Mode::Dictation,
+            ModeKind::Dictation | ModeKind::Vision | ModeKind::Dev => Mode::Dictation,
         }
     }
 
@@ -2629,7 +2664,15 @@ impl StreamingEngine {
             self.enter_vision_mode();
             return;
         }
+        if colour == Colour::Dev {
+            if self.mode.is_standby() {
+                self.apply_wake(crate::wake::Wake::On, heard);
+            }
+            self.enter_dev_mode();
+            return;
+        }
         self.leave_vision_mode();
+        self.leave_dev_mode();
         match colour {
             Colour::Orange => {
                 self.apply_wake(crate::wake::Wake::Off, heard);
@@ -2646,7 +2689,7 @@ impl StreamingEngine {
                 }
                 return;
             }
-            Colour::Blue | Colour::Yellow | Colour::Pink => {}
+            Colour::Blue | Colour::Yellow | Colour::Pink | Colour::Dev => {}
         }
         if self.mode.is_standby() {
             self.apply_wake(crate::wake::Wake::On, heard);
@@ -2901,6 +2944,52 @@ impl StreamingEngine {
     fn leave_vision_mode(&mut self) {
         if self.mode.is_vision() {
             self.set_mode(crate::vad_mode::Mode::Dictation);
+        }
+    }
+
+    /// Dev mode, from dictation, command or vision mode (standby wakes
+    /// first): what is said next is a letter to the ears repo.
+    fn enter_dev_mode(&mut self) {
+        let Some(command) = self.dev_command.clone() else {
+            return;
+        };
+        self.ghost_clear();
+        if !self.mode.is_dev() {
+            info!("Dev mode on: say the bug or the feature, then \"send\"");
+            self.set_mode(crate::vad_mode::Mode::Dev);
+            crate::dev::spawn(&command, "start");
+        }
+        crate::desktop::AudioFeedback::beep_done().ok();
+    }
+
+    fn leave_dev_mode(&mut self) {
+        if self.mode.is_dev() {
+            self.set_mode(crate::vad_mode::Mode::Dictation);
+        }
+    }
+
+    /// An utterance in dev mode: a line of the letter, a correction, or
+    /// the word that sends it (the helper tells which).
+    async fn dev_heard(&mut self, heard: &str) {
+        let Some(command) = self.dev_command.clone() else {
+            return;
+        };
+        let outcome = crate::dev::heard(&command, heard).await;
+        info!("Dev mode: {:?} -> {:?}", heard, outcome);
+        match outcome {
+            crate::dev::Heard::Kept => {}
+            crate::dev::Heard::Failed => {
+                crate::desktop::AudioFeedback::beep_error().ok();
+            }
+            crate::dev::Heard::Finished | crate::dev::Heard::Cancelled => {
+                self.dev_ended_by_helper = true;
+                self.set_mode(crate::vad_mode::Mode::Dictation);
+                crate::desktop::AudioFeedback::beep_done().ok();
+                self.send_event(StreamingEvent::VoiceCommand {
+                    name: format!("dev-{:?}", outcome).to_lowercase(),
+                    text: heard.to_string(),
+                });
+            }
         }
     }
 

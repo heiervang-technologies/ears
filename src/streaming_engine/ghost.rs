@@ -736,6 +736,7 @@ impl StreamingEngine {
         let speaking = self.vad_detector.is_speaking();
         let probable = self.vad_detector.is_probably_speaking();
         let standby = self.mode.is_standby();
+        let dev = self.mode.is_dev();
         let say_echo = self.say_echo.enabled.then(|| self.say_echo.clone());
         let say_playing = self.say_playing.clone();
         // A whole command of the mode ends the utterance soonest. Command
@@ -868,8 +869,10 @@ impl StreamingEngine {
                     command,
                 );
             }
-            if muted && !claimed {
-                continue; // typing switched off: show nothing in the target
+            if (muted && !claimed) || dev {
+                // typing switched off, or dev mode (the words are a letter
+                // in its own window): show nothing in the target
+                continue;
             }
             if muted {
                 // The claimant draws it, not fcitx. A run command's words are
