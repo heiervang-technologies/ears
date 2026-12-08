@@ -52,6 +52,41 @@ CLEAR = ["clear", "clear all", "clear it", "clear that", "start over", "clear th
 BREAK = re.compile(r"[\s,.;:]*\bnew (line|paragraph)\b[\s,.;:!?]*", re.I)
 BUGGY = re.compile(r"\b(bug|bugs|broken|breaks|error|errors|crash|crashes|crashed|fails|failed|failing|"
                    r"doesn'?t work|does not work|not working|wrong|stuck|freezes|hangs)\b", re.I)
+# Talking about bugs is not one: "now I can report bugs".
+NOT_BUGGY = re.compile(r"\b(report(ing|s)? (a |the )?bugs?|bugs? reports?|file (a )?bugs?)\b", re.I)
+WISHFUL = re.compile(r"\b(could|should|would be (nice|great|cool)|want|wish|add|adding|feature|features|"
+                     r"support|customi[sz]able|configurable|ability|in the future|it would|let me|"
+                     r"make it|improve|improvement|option)\b", re.I)
+# Spoken filler: dropped from the letter, and never a title.
+FILLER = re.compile(r"(?<![\w'])(uh+|um+|uhm|erm|er|ah)(?![\w'])[,.]?\s*", re.I)
+OPENERS = re.compile(r"^(?:(?:okay|ok|so|right|well|yeah|yes|honestly|great|alright|and|but|also|"
+                     r"i guess|i think|like|hmm|anyway)[,.!]?\s+)+", re.I)
+
+
+def load_words():
+    """The word lists, with additions from ~/.config/ears/dev.toml:
+
+        end = ["ship it"]       # more ways to say send
+        cancel = ["forget it"]
+        clear = ["wipe it"]
+        undo = ["delete that"]
+        replace = false         # true: these lists replace the defaults
+    """
+    path = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config"), "ears/dev.toml")
+    try:
+        import tomllib
+        with open(path, "rb") as f:
+            conf = tomllib.load(f)
+    except (OSError, ValueError, ImportError):
+        return
+    g = globals()
+    for key, name in (("end", "END"), ("cancel", "CANCEL"), ("clear", "CLEAR"), ("undo", "UNDO")):
+        extra = [" ".join(words(w)) for w in conf.get(key, []) if isinstance(w, str) and words(w)]
+        if extra:
+            g[name] = extra if conf.get("replace") else g[name] + extra
+
+
+load_words()
 
 
 # ---------------------------------------------------------------- state
@@ -136,7 +171,7 @@ def add(letter, piece):
         if i % 2:  # the captured kind of break
             out = out.rstrip(" ") + ("\n" if part.lower() == "line" else "\n\n")
             continue
-        part = tidy(part)
+        part = tidy(FILLER.sub("", part))
         if part:
             fresh = not out.strip() or out.rstrip(" ").endswith(("\n", ".", "!", "?"))
             part = part[:1].upper() + part[1:] if fresh else part
@@ -150,14 +185,34 @@ def drop_last_sentence(letter):
 
 
 def title_of(letter):
-    first = re.split(r"(?<=[.!?])\s+", letter.strip(), maxsplit=1)[0].rstrip(".!? ")
+    """The first sentence that says something (four words or more, openers
+    like "okay so" dropped), at most 72 characters. EARS_DEV_TITLE_CMD, if
+    set, is asked first: the letter on stdin, a title on stdout."""
+    cmd = os.environ.get("EARS_DEV_TITLE_CMD")
+    if cmd:
+        try:
+            out = subprocess.run(cmd, shell=True, input=letter, capture_output=True, text=True,
+                                 timeout=20).stdout.strip().splitlines()
+            if out and out[0].strip():
+                return out[0].strip()[:72]
+        except (OSError, subprocess.SubprocessError):
+            pass
+    sentences = [OPENERS.sub("", x).strip().rstrip(".!? ")
+                 for x in re.split(r"(?<=[.!?])\s+|\n+", FILLER.sub("", letter).strip())]
+    sentences = [x for x in sentences if x]
+    first = next((x for x in sentences if len(x.split()) >= 4), None)
+    if first is None:
+        first = " ".join(" ".join(sentences).split()[:10])
+    first = first[:1].upper() + first[1:]
     if len(first) > 72:
         first = first[:71].rsplit(" ", 1)[0].rstrip(",;: ") + "…"
     return first or "Voice report from ears dev mode"
 
 
 def kind_of(letter):
-    return "bug" if BUGGY.search(letter) else "enhancement"
+    """bug when it reads more like something broken than like a wish."""
+    text = NOT_BUGGY.sub(" ", letter)
+    return "bug" if len(BUGGY.findall(text)) > len(WISHFUL.findall(text)) else "enhancement"
 
 
 # ---------------------------------------------------------------- window
