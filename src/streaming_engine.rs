@@ -122,6 +122,14 @@ pub const BORDERLINE_FRACTION: f32 = 0.6;
 /// than holding Backspace for seconds.
 const UNDO_MAX_CHARS: usize = 1000;
 
+/// Longest stretch "back N words/tokens" deletes ("back five hundred
+/// tokens"); sent in chunks of [`DELETE_CHUNK_CHARS`], the focused window
+/// checked again before each, so a focus change stops it.
+const BACK_MAX_CHARS: usize = 4000;
+
+/// Backspaces per ydotool call: about 4 s, inside its 5 s timeout.
+const DELETE_CHUNK_CHARS: usize = 1000;
+
 /// A dictated utterance that reached the focused window.
 #[derive(Debug, Clone, PartialEq)]
 struct UndoMark {
@@ -1905,7 +1913,11 @@ impl StreamingEngine {
         if chars == 0 {
             return Err("nothing to delete");
         }
-        if chars > UNDO_MAX_CHARS {
+        let max = match command {
+            Command::Back(_) | Command::BackTokens(_) => BACK_MAX_CHARS,
+            _ => UNDO_MAX_CHARS,
+        };
+        if chars > max {
             return Err("too long to delete");
         }
         Ok(cut)
@@ -1923,13 +1935,42 @@ impl StreamingEngine {
         };
         let start = Instant::now();
         let chars = self.accumulated_text[cut..].chars().count();
-        let outcome = run_blocking(move || TextInput::send_backspaces(chars))
-            .map(|()| 0)
-            .map_err(|e| {
-                crate::progressive_typing::ProgressiveTypingError::TextInputError(e.to_string())
-            });
-        if self.handle_typing_outcome(outcome, start) {
-            self.forget_typed_after(cut);
+        let mut done = 0;
+        let mut ok = true;
+        while done < chars {
+            // a long delete goes in chunks; stop if the window changed meanwhile
+            if done > 0 && self.deletable_start().is_err() {
+                warn!(
+                    "Voice command {}: focus changed, stopped after {} of {} characters",
+                    command.label(),
+                    done,
+                    chars
+                );
+                break;
+            }
+            let n = (chars - done).min(DELETE_CHUNK_CHARS);
+            let outcome = run_blocking(move || TextInput::send_backspaces(n))
+                .map(|()| 0)
+                .map_err(|e| {
+                    crate::progressive_typing::ProgressiveTypingError::TextInputError(e.to_string())
+                });
+            if !self.handle_typing_outcome(outcome, start) {
+                ok = false;
+                break;
+            }
+            done += n;
+        }
+        if done > 0 {
+            // forget exactly what is gone: the last `done` characters
+            let gone_from = self
+                .accumulated_text
+                .char_indices()
+                .rev()
+                .nth(done - 1)
+                .map_or(cut, |(i, _)| i);
+            self.forget_typed_after(gone_from.max(cut));
+        }
+        if ok && done == chars {
             info!(
                 "Voice command: {}, {} characters ({:?})",
                 command.label(),
