@@ -1894,6 +1894,8 @@ impl StreamingEngine {
                 let lens = self
                     .model_token_lengths(region)
                     .unwrap_or_else(|| rough_token_lengths(region));
+                // Tokenization may wait up to 400 ms while focus changes.
+                self.deletable_start()?;
                 cut_tokens(text, floor, &lens, *n)
             }
             Command::Backtrack => cut_sentence(text, floor),
