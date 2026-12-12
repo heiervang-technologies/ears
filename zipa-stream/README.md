@@ -33,8 +33,8 @@ small one about 0.26 s.
 ```bash
 pip install torch --index-url https://download.pytorch.org/whl/cpu   # lhotse needs it, for fbank only
 pip install lhotse "onnxruntime-gpu[cuda,cudnn]" soundfile numpy aiohttp websockets
-# model.onnx + tokens.txt from https://huggingface.co/anyspeech/zipa-large-crctc-ns-800k
-python server.py ~/Models/zipa/zipa-large-crctc-ns-800k --device 0 --port 30193
+# model.onnx + tokens.txt from https://huggingface.co/anyspeech/zipa-large-crctc-500k (CC BY 4.0)
+python server.py ~/Models/zipa/zipa-large-crctc-500k --device 0 --port 30193
 python stream_test.py ws://127.0.0.1:30193/v1/ears/stream clip.wav
 ```
 
@@ -63,8 +63,10 @@ and IPA mode" in the main README.
 
 ## Caveats
 
-- The `ns` checkpoints are CC BY-NC-SA 4.0 (non-commercial). The
-  `zipa-large-crctc-500k` checkpoint is CC BY 4.0 and slightly worse.
+- The default is `zipa-large-crctc-500k`, CC BY 4.0 (credit the ZIPA
+  authors). The `ns` checkpoints score somewhat better but are CC BY-NC-SA 4.0
+  (non-commercial, from their MMS-ulab v2 pseudo-labels); the server takes
+  either, the files and phone set are the same.
 - Norwegian: ZIPA's training data has only about 8 h of Bokmål. No tonemes.
 - The training labels are phonemic, so output leans towards dictionary
   pronunciation.
