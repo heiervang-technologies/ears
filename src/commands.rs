@@ -41,9 +41,14 @@ pub struct VoiceCommands {
     #[serde(default = "default_undo", deserialize_with = "more_undo")]
     pub undo: Vec<String>,
     /// Words that, followed by a number from 1 to 10 ("back 3", "back
-    /// three"), delete that many of the last dictated words.
+    /// three"), delete that many of the last dictated words. A unit after
+    /// the number picks what is counted: "back two words", "back two
+    /// tokens" (the ASR model's own word pieces); without one, `back_unit`.
     #[serde(default = "default_back", deserialize_with = "more_back")]
     pub back: Vec<String>,
+    /// What a bare "back N" counts: "words" (default) or "tokens".
+    #[serde(default)]
+    pub back_unit: BackUnit,
     /// Phrases that delete the last dictated sentence.
     #[serde(default = "default_backtrack", deserialize_with = "more_backtrack")]
     pub backtrack: Vec<String>,
@@ -733,8 +738,14 @@ fn default_backtrack() -> Vec<String> {
     vec!["backtrack".into(), "back track".into()]
 }
 
-/// Most words "back N" deletes.
-pub const BACK_MAX_WORDS: usize = 10;
+/// Most words or tokens "back N <unit>" deletes ("back five hundred
+/// tokens"; the characters are capped separately).
+pub const BACK_MAX_WORDS: usize = 999;
+
+/// Most a bare "back N" (no unit said) deletes: a longer count must name its
+/// unit, so a sentence that happens to start with "back" and a number is
+/// never a large delete.
+pub const BACK_BARE_MAX: usize = 10;
 
 fn default_standby() -> Vec<String> {
     vec!["ears vad".into(), "ears v a d".into()]
@@ -821,6 +832,45 @@ fn default_accept_ms() -> u64 {
     200
 }
 
+/// What "back N" counts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BackUnit {
+    /// Whitespace-separated words.
+    #[default]
+    Words,
+    /// The ASR model's tokens (word pieces).
+    Tokens,
+}
+
+impl VoiceCommands {
+    /// "two", "two words", "two tokens" (after a back word): the delete
+    /// command, the unit spoken or else `back_unit`.
+    fn back_count(&self, rest: &str) -> Option<Command> {
+        let words: Vec<&str> = rest.split(' ').collect();
+        let (number, unit, said_unit) = match words.split_last() {
+            Some((&("word" | "words"), number)) => (number, BackUnit::Words, true),
+            Some((&("token" | "tokens" | "tokin" | "tokins"), number)) => {
+                (number, BackUnit::Tokens, true)
+            }
+            _ => (&words[..], self.back_unit, false),
+        };
+        let n = match number {
+            // a bare count keeps the old rules: one word, homophones ("to"), 1 to 10
+            [one] if !said_unit => count_up_to(one, BACK_BARE_MAX)?,
+            // with a unit: real numbers only, up to BACK_MAX_WORDS
+            many if said_unit => {
+                spoken_number(many).filter(|n| (1..=BACK_MAX_WORDS).contains(n))?
+            }
+            _ => return None,
+        };
+        Some(match unit {
+            BackUnit::Words => Command::Back(n),
+            BackUnit::Tokens => Command::BackTokens(n),
+        })
+    }
+}
+
 impl Default for VoiceCommands {
     fn default() -> Self {
         Self {
@@ -830,6 +880,7 @@ impl Default for VoiceCommands {
             new_line: default_new_line(),
             undo: default_undo(),
             back: default_back(),
+            back_unit: BackUnit::default(),
             backtrack: default_backtrack(),
             standby: default_standby(),
             wake: default_wake(),
@@ -862,6 +913,10 @@ pub enum Command {
     Undo,
     /// Delete this many of the last dictated words (1 to 10).
     Back(usize),
+    /// Delete this many of the last dictated tokens: the ASR model's own
+    /// word pieces where the server can tokenize, else words and
+    /// punctuation marks.
+    BackTokens(usize),
     /// Delete the last dictated sentence.
     Backtrack,
     /// Press a key combination from `[commands.keys]`, e.g. "ctrl+b".
@@ -888,6 +943,7 @@ impl Command {
             Command::NewLine => "new_line",
             Command::Undo => "undo",
             Command::Back(_) => "back",
+            Command::BackTokens(_) => "back_tokens",
             Command::Backtrack => "backtrack",
             Command::Keys(_) => "keys",
             Command::Literal(_) => "literal",
@@ -903,6 +959,7 @@ impl Command {
             Command::Keys(combo) => format!("keys:{combo}"),
             Command::Run { name, .. } => name.clone(),
             Command::Back(n) => format!("back:{n}"),
+            Command::BackTokens(n) => format!("back_tokens:{n}"),
             other => other.name().to_string(),
         }
     }
@@ -1015,13 +1072,13 @@ impl VoiceCommands {
         }
         for word in &self.back {
             let prefix = normalize(word);
-            if let Some(n) = said
+            if let Some(command) = said
                 .strip_prefix(&prefix)
                 .filter(|_| !prefix.is_empty())
                 .and_then(|rest| rest.strip_prefix(' '))
-                .and_then(count)
+                .and_then(|rest| self.back_count(rest))
             {
-                return Some(Command::Back(n));
+                return Some(command);
             }
         }
         if let Some((_, combo)) = self
@@ -1224,13 +1281,81 @@ fn rest_after(transcript: &str, phrase: &str, said: &str) -> String {
     said[phrase.len()..].trim().to_string()
 }
 
-/// A spoken count from 1 to [`BACK_MAX_WORDS`]: digits, number words, and
-/// the homophones ASR writes for them ("to", "for").
-fn count(word: &str) -> Option<usize> {
-    count_up_to(word, BACK_MAX_WORDS)
+/// A number said in words, up to 999: "five hundred", "two hundred and
+/// fifty", "a hundred", "twenty three", "one hundred 5". None for anything
+/// else, so an ordinary sentence after "back" is never taken as a count.
+fn spoken_number(words: &[&str]) -> Option<usize> {
+    let unit = |w: &str| -> Option<usize> {
+        Some(match w {
+            "one" => 1,
+            "two" => 2,
+            "three" => 3,
+            "four" => 4,
+            "five" => 5,
+            "six" => 6,
+            "seven" => 7,
+            "eight" => 8,
+            "nine" => 9,
+            "ten" => 10,
+            "eleven" => 11,
+            "twelve" => 12,
+            "thirteen" => 13,
+            "fourteen" => 14,
+            "fifteen" => 15,
+            "sixteen" => 16,
+            "seventeen" => 17,
+            "eighteen" => 18,
+            "nineteen" => 19,
+            d if !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()) => {
+                d.parse::<usize>().ok()?
+            }
+            _ => return None,
+        })
+    };
+    let tens = |w: &str| -> Option<usize> {
+        Some(match w {
+            "twenty" => 20,
+            "thirty" => 30,
+            "forty" => 40,
+            "fifty" => 50,
+            "sixty" => 60,
+            "seventy" => 70,
+            "eighty" => 80,
+            "ninety" => 90,
+            _ => return None,
+        })
+    };
+    let mut rest = words;
+    let mut total = 0;
+    // hundreds: "five hundred", "a hundred"
+    if let [h, "hundred", tail @ ..] = rest {
+        total = if matches!(*h, "a" | "one" | "an") {
+            1
+        } else {
+            unit(h).filter(|n| (1..=9).contains(n))?
+        } * 100;
+        rest = tail;
+        if let ["and", tail @ ..] = rest {
+            if tail.is_empty() {
+                return None; // "five hundred and": cut off, not a count
+            }
+            rest = tail;
+        }
+    } else if let ["hundred", tail @ ..] = rest {
+        total = 100;
+        rest = tail;
+    }
+    match rest {
+        [] => {}
+        [t, u] => total += tens(t)? + unit(u).filter(|n| *n < 10)?,
+        [w] => total += tens(w).or_else(|| unit(w).filter(|n| total == 0 || *n < 100))?,
+        _ => return None,
+    }
+    (total > 0).then_some(total)
 }
 
-/// A spoken count from 1 to `max`, as [`count`] reads it.
+/// A spoken count from 1 to `max`: digits, number words, and the homophones
+/// ASR writes for them ("to", "for").
 fn count_up_to(word: &str, max: usize) -> Option<usize> {
     let n = match word {
         "one" | "won" => 1,
@@ -1859,14 +1984,50 @@ mod tests {
     }
 
     #[test]
-    fn back_takes_a_count_from_one_to_ten() {
+    fn back_takes_a_count_from_one_to_999() {
         let c = over();
         assert_eq!(c.parse("Back 3."), Some(Command::Back(3)));
         assert_eq!(c.parse("Back, three."), Some(Command::Back(3)));
         assert_eq!(c.parse("back two"), Some(Command::Back(2)));
         assert_eq!(c.parse("Back to."), Some(Command::Back(2)));
         assert_eq!(c.parse("Back 10."), Some(Command::Back(10)));
-        assert_eq!(c.parse("Back 11."), None);
+        assert_eq!(c.parse("Back two words."), Some(Command::Back(2)));
+        assert_eq!(c.parse("back two tokens"), Some(Command::BackTokens(2)));
+        assert_eq!(c.parse("Back 3 tokens."), Some(Command::BackTokens(3)));
+        assert_eq!(c.parse("back one token"), Some(Command::BackTokens(1)));
+        assert_eq!(c.parse("back two apples"), None);
+        let tokens = VoiceCommands {
+            back_unit: BackUnit::Tokens,
+            ..c.clone()
+        };
+        assert_eq!(tokens.parse("back two"), Some(Command::BackTokens(2)));
+        assert_eq!(tokens.parse("back two words"), Some(Command::Back(2)));
+        assert_eq!(
+            c.parse("Back five hundred tokens."),
+            Some(Command::BackTokens(500))
+        );
+        assert_eq!(
+            c.parse("back two hundred and fifty words"),
+            Some(Command::Back(250))
+        );
+        assert_eq!(
+            c.parse("back a hundred tokens"),
+            Some(Command::BackTokens(100))
+        );
+        assert_eq!(c.parse("back twenty three words"), Some(Command::Back(23)));
+        assert_eq!(c.parse("back fifty tokens"), Some(Command::BackTokens(50)));
+        assert_eq!(c.parse("back twenty three"), None, "above 10 needs a unit");
+        assert_eq!(c.parse("back five hundred and"), None);
+        assert_eq!(c.parse("back 0 hundred five tokens"), None);
+        assert_eq!(c.parse("back one hundred and tokens"), None);
+        assert_eq!(c.parse("back to words"), None, "no homophones with a unit");
+        assert_eq!(c.parse("back to"), Some(Command::Back(2)));
+        assert_eq!(c.parse("back 500 tokens"), Some(Command::BackTokens(500)));
+        assert_eq!(c.parse("back to the future"), None);
+        assert_eq!(c.parse("back two thousand tokens"), None);
+        assert_eq!(c.parse("Back 11."), None, "above 10 needs a unit");
+        assert_eq!(c.parse("Back 11 words."), Some(Command::Back(11)));
+        assert_eq!(c.parse("Back 1000 words."), None);
         assert_eq!(c.parse("Back 0."), None);
         assert_eq!(c.parse("Back."), None, "a bare back is dictation");
         assert_eq!(c.parse("Back to the drawing board."), None);

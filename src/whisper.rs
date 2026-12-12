@@ -245,6 +245,38 @@ impl WhisperClient {
         }
     }
 
+    /// The model's own tokens for `text`, as the byte length of each in
+    /// order, from the server's `/tokenize` (vLLM; byte-level BPE token
+    /// strings). `None` when the server cannot tokenize, or its tokens do
+    /// not add up to `text` exactly.
+    pub async fn token_byte_lengths(&self, text: &str) -> Option<Vec<usize>> {
+        #[derive(Deserialize)]
+        struct Tokenized {
+            token_strs: Option<Vec<String>>,
+        }
+        let mut body = serde_json::json!({
+            "prompt": text,
+            "add_special_tokens": false,
+            "return_token_strs": true,
+        });
+        if let Some(model) = &self.model {
+            body["model"] = serde_json::Value::String(model.clone());
+        }
+        let url = format!("{}/tokenize", self.server_url.trim_end_matches('/'));
+        let response = self
+            .authenticated(self.client.post(&url))
+            .json(&body)
+            .send()
+            .await
+            .ok()?;
+        if !response.status().is_success() {
+            return None;
+        }
+        let strs = response.json::<Tokenized>().await.ok()?.token_strs?;
+        let lens: Vec<usize> = strs.iter().map(|t| byte_level_len(t)).collect();
+        (lens.iter().sum::<usize>() == text.len()).then_some(lens)
+    }
+
     /// Checks if the whisper server is healthy and responding
     ///
     /// # Returns
@@ -952,6 +984,14 @@ impl WhisperClient {
                 started.elapsed().saturating_add(*delay) <= Duration::from_secs(30)
             })
     }
+}
+
+/// How many bytes of text a byte-level BPE token string stands for (GPT-2 /
+/// Qwen style: each byte is drawn as one printable char, e.g. "Ġ" for a
+/// space; printable ASCII and Latin-1 bytes as themselves, the other bytes
+/// shifted up to U+0100..). Every char is one byte.
+fn byte_level_len(token: &str) -> usize {
+    token.chars().count()
 }
 
 #[cfg(test)]

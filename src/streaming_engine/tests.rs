@@ -1393,6 +1393,29 @@ fn test_back_deletes_words_across_utterances_but_not_before_them() {
 }
 
 #[test]
+fn back_tokens_rechecks_focus_after_tokenization() {
+    use crate::commands::Command;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static CHECKED: AtomicBool = AtomicBool::new(false);
+    let dir = tempfile::tempdir().unwrap();
+    let (mut engine, _rx) = seq_engine_at("http://127.0.0.1:9", dir.path().to_path_buf());
+    engine.focus_probe = window_a;
+    engine.accumulated_text = "hello".into();
+    engine.note_typed(5, 0);
+    engine.focus_probe = || {
+        if CHECKED.swap(true, Ordering::SeqCst) {
+            window_b()
+        } else {
+            window_a()
+        }
+    };
+    assert_eq!(
+        engine.delete_cut(&Command::BackTokens(1)),
+        Err("deleting only works in the window it was typed into")
+    );
+}
+
+#[test]
 fn test_backtrack_deletes_the_last_sentence() {
     use crate::commands::Command;
     let dir = tempfile::tempdir().unwrap();
