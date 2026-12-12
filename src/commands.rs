@@ -1332,7 +1332,7 @@ fn spoken_number(words: &[&str]) -> Option<usize> {
         total = if matches!(*h, "a" | "one" | "an") {
             1
         } else {
-            unit(h).filter(|n| *n < 10)?
+            unit(h).filter(|n| (1..=9).contains(n))?
         } * 100;
         rest = tail;
         if let ["and", tail @ ..] = rest {
@@ -2018,6 +2018,7 @@ mod tests {
         assert_eq!(c.parse("back fifty tokens"), Some(Command::BackTokens(50)));
         assert_eq!(c.parse("back twenty three"), None, "above 10 needs a unit");
         assert_eq!(c.parse("back five hundred and"), None);
+        assert_eq!(c.parse("back 0 hundred five tokens"), None);
         assert_eq!(c.parse("back one hundred and tokens"), None);
         assert_eq!(c.parse("back to words"), None, "no homophones with a unit");
         assert_eq!(c.parse("back to"), Some(Command::Back(2)));
