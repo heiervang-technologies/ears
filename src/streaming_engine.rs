@@ -123,12 +123,14 @@ pub const BORDERLINE_FRACTION: f32 = 0.6;
 const UNDO_MAX_CHARS: usize = 1000;
 
 /// Longest stretch "back N words/tokens" deletes ("back five hundred
-/// tokens"); sent in chunks of [`DELETE_CHUNK_CHARS`], the focused window
-/// checked again before each, so a focus change stops it.
-const BACK_MAX_CHARS: usize = 4000;
+/// tokens"): about 6 s of Backspace, inside the audio queue (~10 s) that
+/// waits meanwhile. Sent in chunks of [`DELETE_CHUNK_CHARS`] with the
+/// focused window checked again before each, so a focus change stops it
+/// within ~0.4 s.
+const BACK_MAX_CHARS: usize = 1500;
 
-/// Backspaces per ydotool call: about 4 s, inside its 5 s timeout.
-const DELETE_CHUNK_CHARS: usize = 1000;
+/// Backspaces per ydotool call (~0.4 s).
+const DELETE_CHUNK_CHARS: usize = 100;
 
 /// A dictated utterance that reached the focused window.
 #[derive(Debug, Clone, PartialEq)]
@@ -1960,6 +1962,12 @@ impl StreamingEngine {
             }
             done += n;
         }
+        if !ok {
+            // a failed chunk: what is on screen is unknown. handle_typing_outcome
+            // reset the typer; nothing typed so far may be deleted any more.
+            self.undo_marks.clear();
+            return;
+        }
         if done > 0 {
             // forget exactly what is gone: the last `done` characters
             let gone_from = self
@@ -1970,7 +1978,7 @@ impl StreamingEngine {
                 .map_or(cut, |(i, _)| i);
             self.forget_typed_after(gone_from.max(cut));
         }
-        if ok && done == chars {
+        if done == chars {
             info!(
                 "Voice command: {}, {} characters ({:?})",
                 command.label(),

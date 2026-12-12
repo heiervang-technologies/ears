@@ -738,9 +738,14 @@ fn default_backtrack() -> Vec<String> {
     vec!["backtrack".into(), "back track".into()]
 }
 
-/// Most words or tokens "back N" deletes ("back five hundred tokens"; the
-/// characters are capped separately).
+/// Most words or tokens "back N <unit>" deletes ("back five hundred
+/// tokens"; the characters are capped separately).
 pub const BACK_MAX_WORDS: usize = 999;
+
+/// Most a bare "back N" (no unit said) deletes: a longer count must name its
+/// unit, so a sentence that happens to start with "back" and a number is
+/// never a large delete.
+pub const BACK_BARE_MAX: usize = 10;
 
 fn default_standby() -> Vec<String> {
     vec!["ears vad".into(), "ears v a d".into()]
@@ -843,16 +848,21 @@ impl VoiceCommands {
     /// command, the unit spoken or else `back_unit`.
     fn back_count(&self, rest: &str) -> Option<Command> {
         let words: Vec<&str> = rest.split(' ').collect();
-        let (number, unit) = match words.split_last() {
-            Some((&("word" | "words"), number)) => (number, BackUnit::Words),
+        let (number, unit, said_unit) = match words.split_last() {
+            Some((&("word" | "words"), number)) => (number, BackUnit::Words, true),
             Some((&("token" | "tokens" | "tokin" | "tokins"), number)) => {
-                (number, BackUnit::Tokens)
+                (number, BackUnit::Tokens, true)
             }
-            _ => (&words[..], self.back_unit),
+            _ => (&words[..], self.back_unit, false),
         };
         let n = match number {
-            [one] => count(one)?,
-            many => spoken_number(many).filter(|n| (1..=BACK_MAX_WORDS).contains(n))?,
+            // a bare count keeps the old rules: one word, homophones ("to"), 1 to 10
+            [one] if !said_unit => count_up_to(one, BACK_BARE_MAX)?,
+            // with a unit: real numbers only, up to BACK_MAX_WORDS
+            many if said_unit => {
+                spoken_number(many).filter(|n| (1..=BACK_MAX_WORDS).contains(n))?
+            }
+            _ => return None,
         };
         Some(match unit {
             BackUnit::Words => Command::Back(n),
@@ -1271,12 +1281,6 @@ fn rest_after(transcript: &str, phrase: &str, said: &str) -> String {
     said[phrase.len()..].trim().to_string()
 }
 
-/// A spoken count from 1 to [`BACK_MAX_WORDS`]: digits, number words, and
-/// the homophones ASR writes for them ("to", "for").
-fn count(word: &str) -> Option<usize> {
-    count_up_to(word, BACK_MAX_WORDS)
-}
-
 /// A number said in words, up to 999: "five hundred", "two hundred and
 /// fifty", "a hundred", "twenty three", "one hundred 5". None for anything
 /// else, so an ordinary sentence after "back" is never taken as a count.
@@ -1302,7 +1306,10 @@ fn spoken_number(words: &[&str]) -> Option<usize> {
             "seventeen" => 17,
             "eighteen" => 18,
             "nineteen" => 19,
-            d => d.parse::<usize>().ok().filter(|n| *n < 100)?,
+            d if !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()) => {
+                d.parse::<usize>().ok()?
+            }
+            _ => return None,
         })
     };
     let tens = |w: &str| -> Option<usize> {
@@ -1329,6 +1336,9 @@ fn spoken_number(words: &[&str]) -> Option<usize> {
         } * 100;
         rest = tail;
         if let ["and", tail @ ..] = rest {
+            if tail.is_empty() {
+                return None; // "five hundred and": cut off, not a count
+            }
             rest = tail;
         }
     } else if let ["hundred", tail @ ..] = rest {
@@ -1338,13 +1348,14 @@ fn spoken_number(words: &[&str]) -> Option<usize> {
     match rest {
         [] => {}
         [t, u] => total += tens(t)? + unit(u).filter(|n| *n < 10)?,
-        [w] => total += tens(w).or_else(|| unit(w))?,
+        [w] => total += tens(w).or_else(|| unit(w).filter(|n| total == 0 || *n < 100))?,
         _ => return None,
     }
-    (total > 0 && (rest.len() < words.len() || words.len() > 1)).then_some(total)
+    (total > 0).then_some(total)
 }
 
-/// A spoken count from 1 to `max`, as [`count`] reads it.
+/// A spoken count from 1 to `max`: digits, number words, and the homophones
+/// ASR writes for them ("to", "for").
 fn count_up_to(word: &str, max: usize) -> Option<usize> {
     let n = match word {
         "one" | "won" => 1,
@@ -2003,12 +2014,19 @@ mod tests {
             c.parse("back a hundred tokens"),
             Some(Command::BackTokens(100))
         );
-        assert_eq!(c.parse("back twenty three"), Some(Command::Back(23)));
+        assert_eq!(c.parse("back twenty three words"), Some(Command::Back(23)));
+        assert_eq!(c.parse("back fifty tokens"), Some(Command::BackTokens(50)));
+        assert_eq!(c.parse("back twenty three"), None, "above 10 needs a unit");
+        assert_eq!(c.parse("back five hundred and"), None);
+        assert_eq!(c.parse("back one hundred and tokens"), None);
+        assert_eq!(c.parse("back to words"), None, "no homophones with a unit");
+        assert_eq!(c.parse("back to"), Some(Command::Back(2)));
         assert_eq!(c.parse("back 500 tokens"), Some(Command::BackTokens(500)));
         assert_eq!(c.parse("back to the future"), None);
         assert_eq!(c.parse("back two thousand tokens"), None);
-        assert_eq!(c.parse("Back 11."), Some(Command::Back(11)));
-        assert_eq!(c.parse("Back 1000."), None);
+        assert_eq!(c.parse("Back 11."), None, "above 10 needs a unit");
+        assert_eq!(c.parse("Back 11 words."), Some(Command::Back(11)));
+        assert_eq!(c.parse("Back 1000 words."), None);
         assert_eq!(c.parse("Back 0."), None);
         assert_eq!(c.parse("Back."), None, "a bare back is dictation");
         assert_eq!(c.parse("Back to the drawing board."), None);
