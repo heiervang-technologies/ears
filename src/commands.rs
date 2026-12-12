@@ -41,9 +41,14 @@ pub struct VoiceCommands {
     #[serde(default = "default_undo", deserialize_with = "more_undo")]
     pub undo: Vec<String>,
     /// Words that, followed by a number from 1 to 10 ("back 3", "back
-    /// three"), delete that many of the last dictated words.
+    /// three"), delete that many of the last dictated words. A unit after
+    /// the number picks what is counted: "back two words", "back two
+    /// tokens" (the ASR model's own word pieces); without one, `back_unit`.
     #[serde(default = "default_back", deserialize_with = "more_back")]
     pub back: Vec<String>,
+    /// What a bare "back N" counts: "words" (default) or "tokens".
+    #[serde(default)]
+    pub back_unit: BackUnit,
     /// Phrases that delete the last dictated sentence.
     #[serde(default = "default_backtrack", deserialize_with = "more_backtrack")]
     pub backtrack: Vec<String>,
@@ -821,6 +826,40 @@ fn default_accept_ms() -> u64 {
     200
 }
 
+/// What "back N" counts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BackUnit {
+    /// Whitespace-separated words.
+    #[default]
+    Words,
+    /// The ASR model's tokens (word pieces).
+    Tokens,
+}
+
+impl VoiceCommands {
+    /// "two", "two words", "two tokens" (after a back word): the delete
+    /// command, the unit spoken or else `back_unit`.
+    fn back_count(&self, rest: &str) -> Option<Command> {
+        let (n, unit) = match rest.split_once(' ') {
+            None => (rest, self.back_unit),
+            Some((n, unit)) => (
+                n,
+                match unit {
+                    "word" | "words" => BackUnit::Words,
+                    "token" | "tokens" | "tokin" | "tokins" => BackUnit::Tokens,
+                    _ => return None,
+                },
+            ),
+        };
+        let n = count(n)?;
+        Some(match unit {
+            BackUnit::Words => Command::Back(n),
+            BackUnit::Tokens => Command::BackTokens(n),
+        })
+    }
+}
+
 impl Default for VoiceCommands {
     fn default() -> Self {
         Self {
@@ -830,6 +869,7 @@ impl Default for VoiceCommands {
             new_line: default_new_line(),
             undo: default_undo(),
             back: default_back(),
+            back_unit: BackUnit::default(),
             backtrack: default_backtrack(),
             standby: default_standby(),
             wake: default_wake(),
@@ -862,6 +902,10 @@ pub enum Command {
     Undo,
     /// Delete this many of the last dictated words (1 to 10).
     Back(usize),
+    /// Delete this many of the last dictated tokens: the ASR model's own
+    /// word pieces where the server can tokenize, else words and
+    /// punctuation marks.
+    BackTokens(usize),
     /// Delete the last dictated sentence.
     Backtrack,
     /// Press a key combination from `[commands.keys]`, e.g. "ctrl+b".
@@ -888,6 +932,7 @@ impl Command {
             Command::NewLine => "new_line",
             Command::Undo => "undo",
             Command::Back(_) => "back",
+            Command::BackTokens(_) => "back_tokens",
             Command::Backtrack => "backtrack",
             Command::Keys(_) => "keys",
             Command::Literal(_) => "literal",
@@ -903,6 +948,7 @@ impl Command {
             Command::Keys(combo) => format!("keys:{combo}"),
             Command::Run { name, .. } => name.clone(),
             Command::Back(n) => format!("back:{n}"),
+            Command::BackTokens(n) => format!("back_tokens:{n}"),
             other => other.name().to_string(),
         }
     }
@@ -1015,13 +1061,13 @@ impl VoiceCommands {
         }
         for word in &self.back {
             let prefix = normalize(word);
-            if let Some(n) = said
+            if let Some(command) = said
                 .strip_prefix(&prefix)
                 .filter(|_| !prefix.is_empty())
                 .and_then(|rest| rest.strip_prefix(' '))
-                .and_then(count)
+                .and_then(|rest| self.back_count(rest))
             {
-                return Some(Command::Back(n));
+                return Some(command);
             }
         }
         if let Some((_, combo)) = self
@@ -1866,6 +1912,17 @@ mod tests {
         assert_eq!(c.parse("back two"), Some(Command::Back(2)));
         assert_eq!(c.parse("Back to."), Some(Command::Back(2)));
         assert_eq!(c.parse("Back 10."), Some(Command::Back(10)));
+        assert_eq!(c.parse("Back two words."), Some(Command::Back(2)));
+        assert_eq!(c.parse("back two tokens"), Some(Command::BackTokens(2)));
+        assert_eq!(c.parse("Back 3 tokens."), Some(Command::BackTokens(3)));
+        assert_eq!(c.parse("back one token"), Some(Command::BackTokens(1)));
+        assert_eq!(c.parse("back two apples"), None);
+        let tokens = VoiceCommands {
+            back_unit: BackUnit::Tokens,
+            ..c.clone()
+        };
+        assert_eq!(tokens.parse("back two"), Some(Command::BackTokens(2)));
+        assert_eq!(tokens.parse("back two words"), Some(Command::Back(2)));
         assert_eq!(c.parse("Back 11."), None);
         assert_eq!(c.parse("Back 0."), None);
         assert_eq!(c.parse("Back."), None, "a bare back is dictation");

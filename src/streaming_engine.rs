@@ -1674,7 +1674,7 @@ impl StreamingEngine {
         use crate::commands::Command;
         if matches!(
             command,
-            Command::Undo | Command::Back(_) | Command::Backtrack
+            Command::Undo | Command::Back(_) | Command::BackTokens(_) | Command::Backtrack
         ) {
             self.delete_typed(command, heard);
             return;
@@ -1698,6 +1698,7 @@ impl StreamingEngine {
             | Command::Join
             | Command::Undo
             | Command::Back(_)
+            | Command::BackTokens(_)
             | Command::Backtrack
             | Command::Run { .. } => return,
         }
@@ -1852,6 +1853,34 @@ impl StreamingEngine {
         Ok(first.accumulated_len)
     }
 
+    /// The ASR model's tokens for `text` (byte length of each), asked of the
+    /// server with a short deadline. `None` off a multi-thread runtime, or
+    /// when the server is slow or cannot tokenize.
+    fn model_token_lengths(&self, text: &str) -> Option<Vec<usize>> {
+        let handle = tokio::runtime::Handle::try_current().ok()?;
+        if handle.runtime_flavor() != tokio::runtime::RuntimeFlavor::MultiThread || text.is_empty()
+        {
+            return None;
+        }
+        let client = self.whisper_client.clone();
+        let text = text.to_string();
+        let lens = tokio::task::block_in_place(|| {
+            handle.block_on(async move {
+                tokio::time::timeout(
+                    std::time::Duration::from_millis(TOKENIZE_DEADLINE_MS),
+                    client.token_byte_lengths(&text),
+                )
+                .await
+                .ok()
+                .flatten()
+            })
+        });
+        if lens.is_none() {
+            debug!("Back by tokens: the server did not tokenize; counting words and marks");
+        }
+        lens
+    }
+
     /// Where `accumulated_text` is cut to carry out a delete command.
     fn delete_cut(&self, command: &crate::commands::Command) -> Result<usize, &'static str> {
         use crate::commands::Command;
@@ -1860,6 +1889,13 @@ impl StreamingEngine {
         let cut = match command {
             Command::Undo => self.undo_marks.last().map_or(floor, |m| m.accumulated_len),
             Command::Back(n) => cut_words(text, floor, *n),
+            Command::BackTokens(n) => {
+                let region = text[floor..].trim_end();
+                let lens = self
+                    .model_token_lengths(region)
+                    .unwrap_or_else(|| rough_token_lengths(region));
+                cut_tokens(text, floor, &lens, *n)
+            }
             Command::Backtrack => cut_sentence(text, floor),
             _ => return Err("not a delete command"),
         };
@@ -2364,6 +2400,58 @@ fn cut_words(text: &str, floor: usize, n: usize) -> usize {
         }
     }
     floor + cut
+}
+
+/// How long "back N tokens" waits for the server to tokenize before it
+/// counts words and punctuation marks instead.
+const TOKENIZE_DEADLINE_MS: u64 = 400;
+
+/// Where to cut `text` to delete its last `n` tokens, given the byte length
+/// of each token of `text[floor..].trim_end()`; never before `floor`. A cut
+/// inside a character (a token holding part of one) moves back to its start.
+fn cut_tokens(text: &str, floor: usize, lens: &[usize], n: usize) -> usize {
+    let keep = lens.len().saturating_sub(n);
+    let mut cut = floor + lens[..keep].iter().sum::<usize>();
+    cut = cut.min(text.len());
+    while !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    cut.max(floor)
+}
+
+/// Token lengths without the model: a word with the whitespace before it,
+/// or one punctuation mark (with the whitespace before it), as BPE mostly
+/// splits ordinary text.
+fn rough_token_lengths(text: &str) -> Vec<usize> {
+    let mut lens = Vec::new();
+    let mut start = 0;
+    let mut chars = text.char_indices().peekable();
+    while let Some((_, c)) = chars.peek().copied() {
+        if c.is_whitespace() {
+            chars.next();
+            continue;
+        }
+        if c.is_alphanumeric() {
+            while chars
+                .peek()
+                .is_some_and(|&(_, c)| c.is_alphanumeric() || c == '\'')
+            {
+                chars.next();
+            }
+        } else {
+            chars.next();
+        }
+        let end = chars.peek().map_or(text.len(), |&(i, _)| i);
+        lens.push(end - start);
+        start = end;
+    }
+    if start < text.len() {
+        // trailing whitespace belongs to the last token
+        if let Some(last) = lens.last_mut() {
+            *last += text.len() - start;
+        }
+    }
+    lens
 }
 
 /// Where to cut `text` to delete its last sentence: just after the
@@ -3646,5 +3734,52 @@ mod endpoint_command_tests {
         );
         let sent: Vec<String> = lines.try_iter().filter(|l| l != "S").collect();
         assert_eq!(sent, vec!["X"]);
+    }
+}
+
+#[cfg(test)]
+mod back_tokens_tests {
+    use super::{cut_tokens, rough_token_lengths};
+
+    #[test]
+    fn cuts_the_last_model_tokens() {
+        // Qwen: "back" "tracking" " unbelievable" " words" "," " okay" "?"
+        let text = "backtracking unbelievable words, okay?";
+        let lens = [4, 8, 13, 6, 1, 5, 1];
+        assert_eq!(
+            &text[..cut_tokens(text, 0, &lens, 1)],
+            "backtracking unbelievable words, okay"
+        );
+        assert_eq!(
+            &text[..cut_tokens(text, 0, &lens, 3)],
+            "backtracking unbelievable words"
+        );
+        assert_eq!(&text[..cut_tokens(text, 0, &lens, 6)], "back");
+        assert_eq!(cut_tokens(text, 0, &lens, 20), 0);
+    }
+
+    #[test]
+    fn never_cuts_inside_a_character_or_before_the_floor() {
+        // "hei" " +æ's first byte" "æ's second byte+rl" "ig": dropping the
+        // last two tokens lands inside æ, so the cut moves back to its start
+        let text = "hei ærlig";
+        assert_eq!(cut_tokens(text, 0, &[3, 2, 3, 2], 2), 4);
+        assert_eq!(cut_tokens(text, 4, &[3, 3], 5), 4);
+    }
+
+    #[test]
+    fn rough_tokens_are_words_and_marks() {
+        let text = "hello there, it's fine!";
+        let lens = rough_token_lengths(text);
+        let pieces: Vec<&str> = lens
+            .iter()
+            .scan(0, |at, &l| {
+                let p = &text[*at..*at + l];
+                *at += l;
+                Some(p)
+            })
+            .collect();
+        assert_eq!(pieces, ["hello", " there", ",", " it's", " fine", "!"]);
+        assert_eq!(lens.iter().sum::<usize>(), text.len());
     }
 }
