@@ -3166,8 +3166,14 @@ fn test_a_correction_reaches_back_as_far_as_it_says() {
         let cut = engine.rewrite_cut(r).unwrap();
         engine.accumulated_text[cut..].to_string()
     };
-    let join = |scope| Rewrite { op: Op::Join(""), scope };
-    let upper = |scope| Rewrite { op: Op::Upper, scope };
+    let join = |scope| Rewrite {
+        op: Op::Join(""),
+        scope,
+    };
+    let upper = |scope| Rewrite {
+        op: Op::Upper,
+        scope,
+    };
 
     // Words said one at a time: a join takes the word before too.
     say(&mut engine, "the fore");
@@ -3182,5 +3188,8 @@ fn test_a_correction_reaches_back_as_far_as_it_says() {
     assert_eq!(region(&engine, &join(Scope::Auto)), " long sentence");
     // Counted and "that".
     assert_eq!(region(&engine, &join(Scope::Words(3))), " a long sentence");
-    assert_eq!(region(&engine, &upper(Scope::That)), " this is a long sentence");
+    assert_eq!(
+        region(&engine, &upper(Scope::That)),
+        " this is a long sentence"
+    );
 }

@@ -96,7 +96,10 @@ impl Rewrite {
 }
 
 /// Phrases that are commands whole, with no object needed.
-const STANDALONE: &[(&str, fn() -> Op)] = &[
+/// A phrase and the operation it names.
+type Entry = (&'static str, fn() -> Op);
+
+const STANDALONE: &[Entry] = &[
     ("no spaces", || Op::Join("")),
     ("no space", || Op::Join("")),
     ("in one word", || Op::Join("")),
@@ -116,7 +119,7 @@ const STANDALONE: &[(&str, fn() -> Op)] = &[
 ];
 
 /// Verbs that are words too: only with an object ("that", "it", a count).
-const NEEDS_OBJECT: &[(&str, fn() -> Op)] = &[
+const NEEDS_OBJECT: &[Entry] = &[
     ("join", || Op::Join("")),
     ("capitalize", || Op::Capitalize),
     ("capitalise", || Op::Capitalize),
@@ -202,7 +205,7 @@ pub fn parse(said: &str, heard: &str) -> Option<Rewrite> {
             });
         }
     }
-    let try_list = |list: &[(&str, fn() -> Op)], object: bool| {
+    let try_list = |list: &[Entry], object: bool| {
         for (phrase, op) in list {
             let p: Vec<&str> = phrase.split(' ').collect();
             if words.len() >= p.len() && words[..p.len()] == *p {
