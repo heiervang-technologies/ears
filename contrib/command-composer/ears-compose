@@ -611,6 +611,9 @@ def cmd_suggest():
             return False
         cur["guesses"] = [{"label": g[1], "source": g[2], "steps": g[3], "score": round(g[0], 2)} for g in gs]
         cur["thinking"] = thinking
+        if (cur.get("message") or "").startswith("guessing"):
+            cur["message"] = ("say a number to use a guess, or say the steps" if gs else
+                              "still thinking..." if thinking else "no close guess: say the steps, or guess")
         save(cur)
         return True
     want_ai = bool(infer_command()) and (not guesses or guesses[0][0] < 0.8 or st.get("ask_ai"))

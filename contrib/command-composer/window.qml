@@ -168,7 +168,7 @@ ShellRoot {
                 // ---------------------------------------- guesses
                 Column {
                     width: parent.width; spacing: 6
-                    visible: win.composing && ((win.st.guesses || []).length > 0 || win.st.thinking)
+                    visible: win.composing && ((win.st.guesses || []).length > 0 || !!win.st.thinking)
                     Row {
                         spacing: 10
                         Text { text: "GUESSES  ·  say a number"; color: Theme.faint; font.family: Theme.fontMono; font.pixelSize: Theme.sizeCaption; font.letterSpacing: 2 }
