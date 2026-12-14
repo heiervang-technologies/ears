@@ -421,6 +421,14 @@ recordings of the same voice looks close whatever was said. An action fires
 only on a clear winner (`floor`, `margin`); otherwise nothing happens. Design:
 the wiki page "Embedding-Driven Voice Control".
 
+**New commands by voice.** In command mode, say "new command" and a form
+opens. Either say what the command is called and pick one of the numbered
+guesses, or compose it like a macro ("press control t, then type hello"),
+then say "save". The other phrases are "edit command NAME", "delete command
+NAME" and "undo command change". The helper is
+[`contrib/command-composer`](contrib/command-composer/README.md)
+(`ears-compose` on PATH).
+
 ### Chant mode (VAD)
 
 Say "chant" on its own and command mode turns on with chanting: say the

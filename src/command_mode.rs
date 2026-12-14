@@ -152,6 +152,12 @@ pub enum Effect {
     /// Hand what was meant to an agent: the words after "agent", else the
     /// last words that fired nothing ("" when there are none).
     Agent(String),
+    /// Open the command composer ([`crate::dev::COMPOSE_PROGRAM`]): `verb`
+    /// is new, edit, delete or undo; `words` what followed the phrase.
+    Compose {
+        verb: String,
+        words: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -242,6 +248,55 @@ fn builtins() -> Vec<Action> {
             exact: true,
             ..a("chant", Effect::Chant, crate::chant::PHRASES)
         },
+        compose(
+            "new-command",
+            "new",
+            &[
+                "new command",
+                "add a command",
+                "add command",
+                "add a new command",
+                "create a command",
+                "create command",
+                "make a command",
+                "make a new command",
+            ],
+        ),
+        compose(
+            "edit-command",
+            "edit",
+            &[
+                "edit command",
+                "edit the command",
+                "change command",
+                "change the command",
+                "modify command",
+                "rename command",
+                "rename the command",
+            ],
+        ),
+        compose(
+            "delete-command",
+            "delete",
+            &[
+                "delete command",
+                "delete the command",
+                "remove command",
+                "remove the command",
+                "forget command",
+                "forget the command",
+            ],
+        ),
+        compose(
+            "undo-command-change",
+            "undo",
+            &[
+                "undo command change",
+                "undo the command change",
+                "undo last command change",
+                "undo the last command change",
+            ],
+        ),
         Action {
             exact: true,
             rest: true,
@@ -261,6 +316,21 @@ fn builtins() -> Vec<Action> {
 }
 
 /// Load `path`, writing the shipped defaults there first if it is missing.
+/// A built-in that opens the command composer: exact words, and what
+/// follows them is passed on ("new command open spotify").
+fn compose(name: &str, verb: &str, text: &[&str]) -> Action {
+    Action {
+        exact: true,
+        rest: true,
+        name: name.into(),
+        effect: Effect::Compose {
+            verb: verb.into(),
+            words: String::new(),
+        },
+        text: text.iter().map(|t| t.to_string()).collect(),
+    }
+}
+
 pub fn load_actions(path: &Path) -> Result<(ActionsFile, Vec<Action>)> {
     let err = |e: String| CommandModeError::Actions(path.to_path_buf(), e);
     if !path.exists() {
@@ -1496,6 +1566,10 @@ impl CommandMode {
                 argv.push(arg);
                 Effect::Run(argv)
             }
+            (Effect::Compose { verb, .. }, rest) => Effect::Compose {
+                verb,
+                words: rest.unwrap_or_default().trim().to_string(),
+            },
             (Effect::Agent(_), rest) => Effect::Agent(
                 rest.filter(|r| !r.trim().is_empty())
                     .or_else(|| self.last_miss.clone())
@@ -1698,6 +1772,24 @@ run = ["playerctl", "next"]
         assert!(
             parse_actions("[[action]]\nname = \"x\"\nkeys = \"enter\"\nrest = true\n").is_err()
         );
+    }
+
+    #[test]
+    fn new_command_opens_the_composer_with_what_follows() {
+        let (_, actions) = parse_actions("").unwrap();
+        let r = Router::new(actions, 1.0, 0.1, 3);
+        let (i, rest) = r.by_rest("New command open spotify.").unwrap();
+        assert_eq!(r.actions[i].name, "new-command");
+        assert_eq!(rest, "open spotify");
+        let (i, rest) = r.by_rest("Rename command zoom in").unwrap();
+        assert_eq!(r.actions[i].name, "edit-command");
+        assert_eq!(rest, "zoom in");
+        let (i, _) = r.by_rest("delete the command ui bigger").unwrap();
+        assert_eq!(r.actions[i].name, "delete-command");
+        let (i, rest) = r.by_rest("undo last command change").unwrap();
+        assert_eq!(r.actions[i].name, "undo-command-change");
+        assert_eq!(rest, "");
+        assert_eq!(r.by_rest("a new commander"), None);
     }
 
     #[test]

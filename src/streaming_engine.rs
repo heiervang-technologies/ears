@@ -258,6 +258,11 @@ pub struct StreamingEngine {
     /// The dev mode helper ([`crate::dev`]): dev mode is a mode only with
     /// one, otherwise "dev mode" and "bug report" are just words.
     dev_command: Option<String>,
+    /// The command composer ([`crate::dev::compose_command`]): "new command"
+    /// in command mode opens it in the same buffer mode as the dev letter.
+    compose_command: Option<String>,
+    /// Which helper has the buffer while dev mode is on.
+    buffer: crate::dev::Buffer,
     /// Dev mode ended because the helper said so (the letter went off or
     /// was thrown away): its window still animates, so no `leave`.
     dev_ended_by_helper: bool,
@@ -424,6 +429,8 @@ impl StreamingEngine {
             mode_files: Default::default(),
             vision_enabled: false,
             dev_command: None,
+            compose_command: None,
+            buffer: crate::dev::Buffer::Letter,
             dev_ended_by_helper: false,
             subtitles: None,
             decisions: None,
@@ -2123,7 +2130,11 @@ impl StreamingEngine {
         let (old, new) = (from.kind(), self.mode.kind());
         // Dropping command mode's state also stops loading its anchors.
         drop(from);
-        self.mode_files.publish_sub(new, self.mode.sub_name());
+        let sub = match (new, self.buffer) {
+            (ModeKind::Dev, crate::dev::Buffer::Compose) => Some("compose"),
+            _ => self.mode.sub_name(),
+        };
+        self.mode_files.publish_sub(new, sub);
         if old == new {
             return;
         }
@@ -2144,8 +2155,8 @@ impl StreamingEngine {
             ModeKind::Dev => {
                 info!("Dev mode off");
                 if !std::mem::take(&mut self.dev_ended_by_helper) {
-                    if let Some(command) = &self.dev_command {
-                        crate::dev::spawn(command, "leave");
+                    if let Some(command) = self.buffer_command() {
+                        crate::dev::spawn(&command, "leave");
                     }
                 }
             }
@@ -2616,6 +2627,20 @@ impl StreamingEngine {
         self.dev_command = command;
     }
 
+    /// Allow "new command" in command mode through this composer
+    /// ([`crate::dev::compose_command`]).
+    pub fn set_compose_command(&mut self, command: Option<String>) {
+        self.compose_command = command;
+    }
+
+    /// The helper that has the buffer now: the dev letter or the composer.
+    fn buffer_command(&self) -> Option<String> {
+        match self.buffer {
+            crate::dev::Buffer::Letter => self.dev_command.clone(),
+            crate::dev::Buffer::Compose => self.compose_command.clone(),
+        }
+    }
+
     /// Whether `colour` is a mode here: pink and dev only when switched on.
     fn colour_available(&self, colour: crate::colour_mode::Colour) -> bool {
         use crate::colour_mode::Colour;
@@ -3000,6 +3025,11 @@ impl StreamingEngine {
             return;
         };
         self.ghost_clear();
+        if self.mode.is_dev() && self.buffer != crate::dev::Buffer::Letter {
+            // The composer has the buffer: let it go before the letter opens.
+            self.set_mode(crate::vad_mode::Mode::Dictation);
+        }
+        self.buffer = crate::dev::Buffer::Letter;
         if !self.mode.is_dev() {
             info!("Dev mode on: say the bug or the feature, then \"send\"");
             self.set_mode(crate::vad_mode::Mode::Dev);
@@ -3014,10 +3044,30 @@ impl StreamingEngine {
         }
     }
 
+    /// "new command" (or edit, delete, undo) in command mode: the composer
+    /// takes the buffer, and command mode comes back when it is done.
+    fn enter_compose(&mut self, verb: &str, words: &str) {
+        let Some(command) = self.compose_command.clone() else {
+            info!("New command: no composer (ears-compose is not on PATH)");
+            crate::desktop::AudioFeedback::beep_error().ok();
+            return;
+        };
+        self.ghost_clear();
+        if self.mode.is_dev() {
+            self.set_mode(crate::vad_mode::Mode::Dictation);
+        }
+        self.buffer = crate::dev::Buffer::Compose;
+        info!("Composer on: {} {:?}", verb, words);
+        self.set_mode(crate::vad_mode::Mode::Dev);
+        crate::dev::spawn_with(&command, &["start", verb, words]);
+        crate::desktop::AudioFeedback::beep_done().ok();
+    }
+
     /// An utterance in dev mode: a line of the letter, a correction, or
-    /// the word that sends it (the helper tells which).
+    /// the word that sends it (the helper tells which). The composer the
+    /// same, with command mode (actions read again) after it.
     async fn dev_heard(&mut self, heard: &str) {
-        let Some(command) = self.dev_command.clone() else {
+        let Some(command) = self.buffer_command() else {
             return;
         };
         let outcome = crate::dev::heard(&command, heard).await;
@@ -3030,6 +3080,11 @@ impl StreamingEngine {
             crate::dev::Heard::Finished | crate::dev::Heard::Cancelled => {
                 self.dev_ended_by_helper = true;
                 self.set_mode(crate::vad_mode::Mode::Dictation);
+                if self.buffer == crate::dev::Buffer::Compose {
+                    self.buffer = crate::dev::Buffer::Letter;
+                    self.enter_command_mode("").await;
+                    return;
+                }
                 crate::desktop::AudioFeedback::beep_done().ok();
                 self.send_event(StreamingEvent::VoiceCommand {
                     name: format!("dev-{:?}", outcome).to_lowercase(),
@@ -3421,6 +3476,7 @@ impl StreamingEngine {
                 };
                 self.run_program(&command, &argv, name).await;
             }
+            Effect::Compose { verb, words } => self.enter_compose(&verb, &words),
             Effect::Nothing | Effect::Wrong => {}
         }
     }

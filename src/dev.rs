@@ -11,6 +11,13 @@
 //! | `ears-dev heard "TEXT"`  | each utterance, waited for ([`TIMEOUT`]) |
 //! | `ears-dev leave`         | dev mode is left any other way (detached) |
 //!
+//! The same contract runs the command composer (`ears-compose`,
+//! contrib/command-composer): "new command" in command mode opens a form
+//! where a command is said into being. It starts with `start VERB [WORDS]`
+//! (VERB: new, edit, delete, undo; WORDS: what followed, e.g. the command's
+//! name) and, when it ends, ears goes back to command mode with the actions
+//! read again.
+//!
 //! `heard` exits [`FINISHED`] when the letter went off to be filed and
 //! [`CANCELLED`] when it was thrown away: either way ears goes back to
 //! write mode. The live partials come from the subtitles
@@ -20,6 +27,8 @@ use std::time::Duration;
 
 /// The helper's name on PATH.
 pub const PROGRAM: &str = "ears-dev";
+/// The command composer's name on PATH.
+pub const COMPOSE_PROGRAM: &str = "ears-compose";
 /// `heard`'s exit code: the letter is done and being filed.
 pub const FINISHED: i32 = 10;
 /// `heard`'s exit code: the letter was thrown away.
@@ -65,10 +74,38 @@ pub fn command() -> Option<String> {
         .or_else(|| crate::colour_mode::on_path(PROGRAM).then(|| PROGRAM.to_string()))
 }
 
+/// The command composer to run: `EARS_COMPOSE_COMMAND`, else
+/// `ears-compose` when it is on PATH. None: "new command" is just words.
+pub fn compose_command() -> Option<String> {
+    std::env::var("EARS_COMPOSE_COMMAND")
+        .ok()
+        .filter(|c| !c.trim().is_empty())
+        .or_else(|| {
+            crate::colour_mode::on_path(COMPOSE_PROGRAM).then(|| COMPOSE_PROGRAM.to_string())
+        })
+}
+
+/// Which helper has the buffer while [`crate::vad_mode::Mode::Dev`] is on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Buffer {
+    /// The dev letter (`ears-dev`).
+    #[default]
+    Letter,
+    /// The command composer (`ears-compose`): back to command mode after.
+    Compose,
+}
+
 /// Run `command verb` detached (start, leave).
 pub fn spawn(command: &str, verb: &str) {
-    if let Err(e) = crate::commands::spawn_detached(&[command.to_string(), verb.to_string()]) {
-        tracing::warn!("Cannot run {} {}: {}", command, verb, e);
+    spawn_with(command, &[verb]);
+}
+
+/// Run `command args...` detached.
+pub fn spawn_with(command: &str, args: &[&str]) {
+    let mut argv = vec![command.to_string()];
+    argv.extend(args.iter().map(|a| a.to_string()));
+    if let Err(e) = crate::commands::spawn_detached(&argv) {
+        tracing::warn!("Cannot run {} {:?}: {}", command, args, e);
     }
 }
 
