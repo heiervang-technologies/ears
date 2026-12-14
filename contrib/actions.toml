@@ -105,3 +105,40 @@ text = ["fullscreen", "toggle fullscreen", "full screen", "make it fullscreen", 
 name = "close"
 run = ["hyprctl", "dispatch", "killactive"]
 text = ["close", "close window", "close it", "close this window", "kill window"]
+
+# Size: the app's own zoom (text and widgets, as ctrl plus and ctrl minus do
+# in a browser or terminal) and the window's size (super plus and minus).
+[[action]]
+name = "ui-bigger"
+keys = "ctrl+equal"
+text = ["inflate", "expand ui", "bigger ui", "increase widget size", "bigger widgets", "bigger text", "make it bigger", "control plus"]
+
+[[action]]
+name = "ui-smaller"
+keys = "ctrl+minus"
+text = ["deflate", "shrink ui", "smaller ui", "decrease widget size", "smaller widgets", "smaller text", "make it smaller", "control minus"]
+
+[[action]]
+name = "ui-reset"
+keys = "ctrl+0"
+text = ["normal size", "reset size", "reset widget size", "reset ui", "control zero"]
+
+[[action]]
+name = "window-wider"
+run = ["hyprctl", "dispatch", "resizeactive", "100 0"]
+text = ["wider", "make it wider", "widen the window", "window wider", "super plus"]
+
+[[action]]
+name = "window-narrower"
+run = ["hyprctl", "dispatch", "resizeactive", "-100 0"]
+text = ["narrower", "make it narrower", "window narrower", "super minus"]
+
+[[action]]
+name = "window-taller"
+run = ["hyprctl", "dispatch", "resizeactive", "0 100"]
+text = ["taller", "make it taller", "window taller", "super shift plus"]
+
+[[action]]
+name = "window-shorter"
+run = ["hyprctl", "dispatch", "resizeactive", "0 -100"]
+text = ["shorter", "make it shorter", "window shorter", "super shift minus"]

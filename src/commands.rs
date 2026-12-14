@@ -1276,7 +1276,9 @@ fn count_up_to(word: &str, max: usize) -> Option<usize> {
 /// modifiers first, as `ydotool key` takes them. None if any part is not a
 /// known key name: ctrl, shift, alt, super, a-z, 0-9, f1-f12, enter, tab,
 /// esc, space, backspace, delete, up, down, left, right, home, end,
-/// pageup, pagedown.
+/// pageup, pagedown, minus, equal (also "-", "=", "equals"). Like the
+/// letters these are positions on a US keyboard: "ctrl+equal" is the usual
+/// zoom in, "ctrl+shift+equal" types plus.
 pub fn keycodes(combo: &str) -> Option<Vec<u16>> {
     const LETTERS: &str = "abcdefghijklmnopqrstuvwxyz";
     const LETTER_CODES: [u16; 26] = [
@@ -1293,7 +1295,11 @@ pub fn keycodes(combo: &str) -> Option<Vec<u16>> {
             if let Some(d) = c.to_digit(10) {
                 return Some(if d == 0 { 11 } else { d as u16 + 1 });
             }
-            return None;
+            return match c {
+                '-' => Some(12),
+                '=' => Some(13),
+                _ => None,
+            };
         }
         if let Some(n) = name.strip_prefix('f').and_then(|n| n.parse::<u16>().ok()) {
             return match n {
@@ -1322,6 +1328,8 @@ pub fn keycodes(combo: &str) -> Option<Vec<u16>> {
             "end" => 107,
             "pageup" => 104,
             "pagedown" => 109,
+            "minus" => 12,
+            "equal" | "equals" => 13,
             _ => return None,
         })
     };
@@ -1852,6 +1860,10 @@ mod tests {
         assert_eq!(keycodes("f5"), Some(vec![63]));
         assert_eq!(keycodes("1"), Some(vec![2]));
         assert_eq!(keycodes("0"), Some(vec![11]));
+        assert_eq!(keycodes("ctrl+equal"), Some(vec![29, 13]));
+        assert_eq!(keycodes("ctrl+minus"), Some(vec![29, 12]));
+        assert_eq!(keycodes("super+shift+="), Some(vec![125, 42, 13]));
+        assert_eq!(keycodes("ctrl+-"), Some(vec![29, 12]));
         assert_eq!(keycodes("esc"), Some(vec![1]));
         assert_eq!(keycodes("ctrl+"), None);
         assert_eq!(keycodes("hyper+b"), None);
