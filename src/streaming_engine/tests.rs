@@ -3150,3 +3150,46 @@ async fn test_leaving_command_mode_ends_a_chant() {
         engine.request_wake(crate::wake::Wake::On);
     }
 }
+
+#[test]
+fn test_a_correction_reaches_back_as_far_as_it_says() {
+    use crate::rewrite::{Op, Rewrite, Scope};
+    let dir = tempfile::tempdir().unwrap();
+    let (mut engine, _rx) = seq_engine_at("http://127.0.0.1:9", dir.path().to_path_buf());
+    engine.focus_probe = window_a;
+    let say = |engine: &mut StreamingEngine, piece: &str| {
+        let before = engine.accumulated_text.len();
+        engine.accumulated_text.push_str(piece);
+        engine.note_typed(piece.chars().count(), before);
+    };
+    let region = |engine: &StreamingEngine, r: &Rewrite| {
+        let cut = engine.rewrite_cut(r).unwrap();
+        engine.accumulated_text[cut..].to_string()
+    };
+    let join = |scope| Rewrite {
+        op: Op::Join(""),
+        scope,
+    };
+    let upper = |scope| Rewrite {
+        op: Op::Upper,
+        scope,
+    };
+
+    // Words said one at a time: a join takes the word before too.
+    say(&mut engine, "the fore");
+    say(&mut engine, " grounder");
+    assert_eq!(region(&engine, &join(Scope::Auto)), " fore grounder");
+    // A case change is about what was just said.
+    assert_eq!(region(&engine, &upper(Scope::Auto)), " grounder");
+    // A short utterance joins whole; a long one, its last two words.
+    say(&mut engine, " git hub app");
+    assert_eq!(region(&engine, &join(Scope::Auto)), " git hub app");
+    say(&mut engine, " this is a long sentence");
+    assert_eq!(region(&engine, &join(Scope::Auto)), " long sentence");
+    // Counted and "that".
+    assert_eq!(region(&engine, &join(Scope::Words(3))), " a long sentence");
+    assert_eq!(
+        region(&engine, &upper(Scope::That)),
+        " this is a long sentence"
+    );
+}

@@ -196,6 +196,10 @@ pub fn dictation_phrases(commands: &VoiceCommands, command_mode: bool) -> Phrase
                 .filter(|(_, combo)| crate::commands::key_sequence(combo).is_some())
                 .map(|(phrase, _)| phrase.clone()),
         );
+        if commands.corrections {
+            // Said whole they are done; a count may follow ("no spaces three").
+            open.extend(crate::rewrite::phrases());
+        }
         open.extend(commands.back.iter().cloned());
         open.extend(commands.literal.iter().cloned());
     }

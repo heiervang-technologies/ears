@@ -1679,8 +1679,8 @@ impl StreamingEngine {
             self.delete_typed(command, heard);
             return;
         }
-        if matches!(command, Command::Join) {
-            self.join_typed(heard);
+        if let Command::Rewrite(rewrite) = command {
+            self.rewrite_typed(rewrite, heard);
             return;
         }
         let start = Instant::now();
@@ -1695,7 +1695,7 @@ impl StreamingEngine {
                 None => return,
             },
             Command::Literal(_)
-            | Command::Join
+            | Command::Rewrite(_)
             | Command::Undo
             | Command::Back(_)
             | Command::Backtrack
@@ -1906,10 +1906,35 @@ impl StreamingEngine {
         }
     }
 
-    /// "In one word" on its own: retype the last two dictated words as one
-    /// ("fore grounder" becomes "foregrounder").
-    fn join_typed(&mut self, heard: &str) {
-        let cut = match self.delete_cut(&crate::commands::Command::Back(2)) {
+    /// Where a correction's words start ([`crate::rewrite::Scope`]).
+    fn rewrite_cut(&self, rewrite: &crate::rewrite::Rewrite) -> Result<usize, &'static str> {
+        use crate::commands::Command;
+        use crate::rewrite::Scope;
+        let utterance = || self.delete_cut(&Command::Undo);
+        match rewrite.scope {
+            Scope::That => utterance(),
+            Scope::Words(n) => self.delete_cut(&Command::Back(n)),
+            Scope::Auto if !rewrite.joins() => utterance(),
+            Scope::Auto => {
+                // A join: a short utterance whole ("fore ground er"); a
+                // single word joins the word before it (words said one at a
+                // time); a longer sentence, its last two words.
+                let words = utterance()
+                    .map(|cut| self.accumulated_text[cut..].split_whitespace().count())
+                    .unwrap_or(0);
+                if (2..=crate::rewrite::WHOLE_UTTERANCE).contains(&words) {
+                    utterance()
+                } else {
+                    self.delete_cut(&Command::Back(2))
+                }
+            }
+        }
+    }
+
+    /// A correction said on its own ("no spaces", "camel case", "change
+    /// that to ..."): erase the words it is about and type them rewritten.
+    fn rewrite_typed(&mut self, rewrite: &crate::rewrite::Rewrite, heard: &str) {
+        let cut = match self.rewrite_cut(rewrite) {
             Ok(cut) => cut,
             Err(reason) => {
                 self.discard(reason);
@@ -1917,20 +1942,40 @@ impl StreamingEngine {
             }
         };
         let region = self.accumulated_text[cut..].to_string();
-        let words: Vec<&str> = region.split_whitespace().collect();
-        if words.len() < 2 {
+        let core = region.trim();
+        if core.is_empty() {
+            self.discard("nothing to correct");
+            return;
+        }
+        if rewrite.joins() && core.split_whitespace().count() < 2 {
             self.discard("nothing to join");
             return;
         }
         let lead = &region[..region.len() - region.trim_start().len()];
-        let replacement = format!("{lead}{}", crate::one_word::joined(&words));
-        let erase = region.chars().count();
+        let trail = &region[region.trim_end().len()..];
+        let replacement = format!("{lead}{}{trail}", crate::rewrite::apply(&rewrite.op, core));
+        if replacement == region {
+            self.discard("already so");
+            return;
+        }
+        // Only what changed is erased and typed: the common start stays.
+        let same = region
+            .chars()
+            .zip(replacement.chars())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let erase = region.chars().count() - same;
+        let retyped: String = replacement.chars().skip(same).collect();
         let mode = self.typing_mode;
         let start = Instant::now();
-        let retyped = replacement.clone();
+        let typed = retyped.clone();
         let outcome = run_blocking(move || {
             TextInput::send_backspaces(erase)?;
-            TextInput::type_text(&retyped, mode)
+            if typed.is_empty() {
+                Ok(())
+            } else {
+                TextInput::type_text(&typed, mode)
+            }
         })
         .map(|()| 0)
         .map_err(|e| {
@@ -1944,13 +1989,14 @@ impl StreamingEngine {
                 .set_typed_text(&self.accumulated_text);
             self.note_typed(replacement.chars().count(), before);
             info!(
-                "Voice command: join, {:?} as {:?}",
-                region.trim(),
+                "Voice command: {}, {:?} as {:?}",
+                rewrite.label(),
+                core,
                 replacement.trim()
             );
             crate::desktop::AudioFeedback::beep_done().ok();
             self.send_event(StreamingEvent::VoiceCommand {
-                name: "join".into(),
+                name: rewrite.label(),
                 text: heard.to_string(),
             });
         }

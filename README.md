@@ -769,6 +769,29 @@ window the text went into (Hyprland tells windows apart), and Enter or a
 key command ends what can be scratched, since the text was sent. With
 nothing to scratch, the discard cue plays.
 
+**Corrections** fix the words just typed, said on their own right after
+them (`corrections = true` in `[commands]`, the default). One grammar:
+what to do, then optionally how much.
+
+| say | "fore grounder" becomes |
+|---|---|
+| "no spaces", "in one word" | foregrounder |
+| "with dashes", "kebab case" | fore-grounder |
+| "with underscores", "snake case" | fore_grounder |
+| "camel case" / "pascal case" | foreGrounder / ForeGrounder |
+| "capitalize that" / "title case" | Fore grounder / Fore Grounder |
+| "all caps" / "lowercase that" | FORE GROUNDER / fore grounder |
+| "no punctuation" | the last utterance without `. , ! ? ; :` |
+| "change that to ..." / "make that ..." | the last utterance replaced |
+
+How much: by default the last thing said. For the joins a single word is
+joined to the word before it, so words said one at a time work ("fore",
+"grounder", "no spaces"), and a sentence longer than three words joins its
+last two. "That" means the last utterance whole, and a count reaches back
+that many words: "snake case three", "no spaces last four". Verbs that are
+ordinary words ("capitalize", "join", "lowercase") need their object
+("capitalize that"), so the word alone is still typed.
+
 Key names: `ctrl`, `shift`, `alt`, `super`, `a`-`z`, `0`-`9`, `f1`-`f12`,
 `enter`, `tab`, `esc`, `space`, `backspace`, `delete`, the arrows (`up`,
 `down`, `left`, `right`), `home`, `end`, `pageup` and `pagedown`, joined
