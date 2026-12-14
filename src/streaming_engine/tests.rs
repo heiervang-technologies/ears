@@ -3157,7 +3157,7 @@ fn test_a_correction_reaches_back_as_far_as_it_says() {
     let dir = tempfile::tempdir().unwrap();
     let (mut engine, _rx) = seq_engine_at("http://127.0.0.1:9", dir.path().to_path_buf());
     engine.focus_probe = window_a;
-    let mut say = |engine: &mut StreamingEngine, piece: &str| {
+    let say = |engine: &mut StreamingEngine, piece: &str| {
         let before = engine.accumulated_text.len();
         engine.accumulated_text.push_str(piece);
         engine.note_typed(piece.chars().count(), before);
