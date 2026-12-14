@@ -31,6 +31,7 @@ pub mod one_word;
 pub mod pcm;
 pub mod process;
 pub mod prompt;
+pub mod rewrite;
 pub mod state;
 pub mod submode;
 pub mod subtitles;

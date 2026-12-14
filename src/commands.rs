@@ -101,6 +101,11 @@ pub struct VoiceCommands {
     /// can't be asked, typing goes ahead as before.
     #[serde(default)]
     pub text_fields_only: bool,
+    /// Correction phrases said on their own ("no spaces", "snake case",
+    /// "capitalize that", "change that to ..."): they rewrite the words just
+    /// typed ([`crate::rewrite`]). Default: on.
+    #[serde(default = "default_true")]
+    pub corrections: bool,
     /// Window classes that always get typing, for apps that never tell the
     /// input method about their text fields.
     #[serde(default)]
@@ -842,6 +847,7 @@ impl Default for VoiceCommands {
             steer: Vec::new(),
             steer_timeout_ms: default_steer_timeout_ms(),
             text_fields_only: false,
+            corrections: true,
             type_anyway: Vec::new(),
             sleep_on_language: Vec::new(),
             run: RunCommands::default(),
@@ -868,8 +874,9 @@ pub enum Command {
     Keys(String),
     /// Type this text instead of interpreting it.
     Literal(String),
-    /// "In one word" on its own: join the last two dictated words.
-    Join,
+    /// A correction said on its own ("no spaces", "camel case", "change
+    /// that to ..."): rewrite what was just typed ([`crate::rewrite`]).
+    Rewrite(crate::rewrite::Rewrite),
     /// Start a program from `[commands.run]`.
     Run {
         /// The entry's name, e.g. "friend-wake".
@@ -891,7 +898,7 @@ impl Command {
             Command::Backtrack => "backtrack",
             Command::Keys(_) => "keys",
             Command::Literal(_) => "literal",
-            Command::Join => "join",
+            Command::Rewrite(_) => "rewrite",
             Command::Run { .. } => "run",
         }
     }
@@ -903,6 +910,7 @@ impl Command {
             Command::Keys(combo) => format!("keys:{combo}"),
             Command::Run { name, .. } => name.clone(),
             Command::Back(n) => format!("back:{n}"),
+            Command::Rewrite(r) => r.label(),
             other => other.name().to_string(),
         }
     }
@@ -912,6 +920,10 @@ impl Command {
     pub fn presses_key(&self) -> bool {
         !matches!(self, Command::Literal(_))
     }
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// Lowercase, punctuation to spaces, whitespace collapsed: "Over." and
@@ -1010,8 +1022,10 @@ impl VoiceCommands {
         if is(&self.backtrack) {
             return Some(Command::Backtrack);
         }
-        if crate::one_word::is_phrase(said) {
-            return Some(Command::Join);
+        if self.corrections {
+            if let Some(rewrite) = crate::rewrite::parse(said, transcript) {
+                return Some(Command::Rewrite(rewrite));
+            }
         }
         for word in &self.back {
             let prefix = normalize(word);
@@ -1814,10 +1828,20 @@ mod tests {
     #[test]
     fn in_one_word_alone_joins() {
         let commands = over();
-        assert_eq!(commands.parse("In one word."), Some(Command::Join));
-        assert_eq!(commands.parse("as one word"), Some(Command::Join));
+        let join = |c: Option<Command>| {
+            matches!(
+                c,
+                Some(Command::Rewrite(crate::rewrite::Rewrite {
+                    op: crate::rewrite::Op::Join(""),
+                    ..
+                }))
+            )
+        };
+        assert!(join(commands.parse("In one word.")));
+        assert!(join(commands.parse("as one word")));
+        assert!(join(commands.parse("No spaces.")));
         assert_eq!(commands.parse("fore grounder in one word"), None);
-        assert!(Command::Join.presses_key());
+        assert!(commands.parse("no spaces").unwrap().presses_key());
     }
 
     #[test]
