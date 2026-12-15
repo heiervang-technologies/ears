@@ -77,7 +77,6 @@ RE_CMD = re.compile(
 RE_STREAM_FIN = re.compile(r"The live stream's final came in (\d+) ms")
 RE_PARTIAL_COMMIT = re.compile(r"Committing the stream's last partial")
 RE_WHISPER_HTTP = re.compile(r"Whisper API call completed in ([\d.]+)(ns|µs|us|ms|s)\b")
-RE_TRANSCRIBED = re.compile(r"ears::streaming_engine: Transcribed: (.*)$")
 
 
 def to_ms(val: str, unit: str) -> float:
@@ -104,13 +103,21 @@ def pct(arr: list[float], p: float) -> float | None:
 
 
 def compute_scores(dict_e2e: float | None, cmd_e2e: float | None, dict_proc: float | None, cmd_proc: float | None) -> dict:
-    base_e2e = 0.5 * BASELINE["dictation_e2e_med_ms"] + 0.5 * BASELINE["command_e2e_med_ms"]
-    base_proc = 0.5 * BASELINE["dictation_proc_med_ms"] + 0.5 * BASELINE["command_proc_med_ms"]
+    def matched(metric: str, dictation: float | None, command: float | None) -> tuple[float, float]:
+        # Give each observed workload the same weight on both sides.
+        pairs = [
+            (BASELINE[f"{kind}_{metric}_med_ms"], value)
+            for kind, value in (("dictation", dictation), ("command", command))
+            if value is not None
+        ]
+        if not pairs:
+            # Keep a neutral reference for the empty chart.
+            ref = statistics.mean(BASELINE[f"{kind}_{metric}_med_ms"] for kind in ("dictation", "command"))
+            return ref, ref
+        return statistics.mean(b for b, _ in pairs), statistics.mean(v for _, v in pairs)
 
-    e2e_parts = [v for v in (dict_e2e, cmd_e2e) if v is not None]
-    proc_parts = [v for v in (dict_proc, cmd_proc) if v is not None]
-    cur_e2e = sum(e2e_parts) / len(e2e_parts) if e2e_parts else base_e2e
-    cur_proc = sum(proc_parts) / len(proc_parts) if proc_parts else base_proc
+    base_e2e, cur_e2e = matched("e2e", dict_e2e, cmd_e2e)
+    base_proc, cur_proc = matched("proc", dict_proc, cmd_proc)
 
     e2e_score = max(0.0, min(100.0, 100.0 * (base_e2e - cur_e2e) / max(1.0, base_e2e - INSTANT_FLOOR_E2E_MS)))
     proc_score = max(0.0, min(100.0, 100.0 * (base_proc - cur_proc) / max(1.0, base_proc - INSTANT_FLOOR_PROC_MS)))
@@ -144,6 +151,9 @@ def parse_log(log_path: Path, since_iso: str = "2026-11-26T12:03:32Z", max_point
             if ts and ts < since_iso:
                 continue
 
+            # Ignore legacy and debug transcripts even when they contain timing-like text.
+            if "Transcribed: " in line:
+                continue
             if m := RE_END.search(line):
                 cur = {
                     "ts": ts,
@@ -152,7 +162,6 @@ def parse_log(log_path: Path, since_iso: str = "2026-11-26T12:03:32Z", max_point
                     "asr_ms": None,
                     "path": "stream",
                     "partial_commit": False,
-                    "text": "",
                 }
                 continue
 
@@ -169,9 +178,6 @@ def parse_log(log_path: Path, since_iso: str = "2026-11-26T12:03:32Z", max_point
 
             if m := RE_TR.search(line):
                 cur["asr_ms"] = round(to_ms(m.group(1), m.group(2)), 2)
-
-            if m := RE_TRANSCRIBED.search(line):
-                cur["text"] = m.group(1).strip()[:48]
 
             if m := RE_CMD.search(line):
                 asr = float(m.group(1))
@@ -210,7 +216,7 @@ def parse_log(log_path: Path, since_iso: str = "2026-11-26T12:03:32Z", max_point
                         "idx": len(events) + 1,
                         "ts": ts or cur["ts"],
                         "kind": "dictation",
-                        "label": cur["text"] or f"seg #{m.group(1)}",
+                        "label": f"seg #{m.group(1)}",
                         "end_reason": cur["end_reason"],
                         "path": cur["path"],
                         "partial_commit": cur["partial_commit"],

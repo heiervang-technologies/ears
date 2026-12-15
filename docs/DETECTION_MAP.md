@@ -254,7 +254,7 @@ detection stalled, backlog. All times are CLOCK_MONOTONIC milliseconds.
   ws-listen uses `--socket` or `ears-ws.sock`.
 - **Command socket** `$XDG_RUNTIME_DIR/ears-cmd.sock`: `toggle-auto-enter`,
   and on main `typing-on|off|toggle|status` (runtime typing switch).
-- **WebSocket** `ears ws-listen`, default `0.0.0.0:8765`, no auth.
+- **WebSocket** `ears ws-listen`, default `127.0.0.1:8765`, no auth.
   `{"type":"start"}`/`{"type":"end"}` delimit sessions; binary frames are
   s16le 16 kHz mono; events are echoed back. No capture, health or typing.
 

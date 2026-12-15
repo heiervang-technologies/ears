@@ -641,6 +641,7 @@ dependencies = [
  "url",
  "voice_activity_detector",
  "wiremock",
+ "xattr",
 ]
 
 [[package]]

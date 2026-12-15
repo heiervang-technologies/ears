@@ -18,44 +18,47 @@ use tokio::sync::{broadcast, mpsc};
 use tokio_tungstenite::tungstenite::Message;
 use tracing::{debug, error, info, warn};
 
-/// Start the WebSocket server. Sends received PCM audio as `Vec<f32>` through `audio_tx`.
-/// Echoes streaming events from `event_tx` back to connected clients.
-///
-/// Returns a `JoinHandle` for the server task. The server runs until the handle is aborted
-/// or the process exits.
-pub async fn start_ws_server(
+/// One connection owns its audio queue, event stream and processing future.
+/// Dropping the connection also cancels the processing future.
+pub type Session<F> = (
+    mpsc::Sender<Vec<f32>>,
+    broadcast::Receiver<StreamingEvent>,
+    F,
+);
+
+pub async fn start_ws_server<F>(
     host: &str,
     port: u16,
-    audio_tx: mpsc::Sender<Vec<f32>>,
-    event_tx: broadcast::Sender<StreamingEvent>,
-) -> anyhow::Result<tokio::task::JoinHandle<()>> {
-    let addr: SocketAddr = format!("{}:{}", host, port).parse()?;
-    let listener = TcpListener::bind(&addr).await?;
+    session: impl Fn() -> anyhow::Result<Session<F>> + Send + Sync + 'static,
+) -> anyhow::Result<tokio::task::JoinHandle<()>>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    let addr = SocketAddr::new(host.parse()?, port);
+    let listener = TcpListener::bind(addr).await?;
     info!("WebSocket server listening on ws://{}", addr);
-
-    Ok(spawn_server(listener, audio_tx, event_tx))
+    Ok(spawn_server(listener, session))
 }
 
-fn spawn_server(
+fn spawn_server<F>(
     listener: TcpListener,
-    audio_tx: mpsc::Sender<Vec<f32>>,
-    event_tx: broadcast::Sender<StreamingEvent>,
-) -> tokio::task::JoinHandle<()> {
+    session: impl Fn() -> anyhow::Result<Session<F>> + Send + Sync + 'static,
+) -> tokio::task::JoinHandle<()>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    let session = std::sync::Arc::new(session);
     tokio::spawn(async move {
-        // Aborting the listener also cancels clients blocked on queue space.
         let mut clients = tokio::task::JoinSet::new();
         loop {
             tokio::select! {
                 accepted = listener.accept() => match accepted {
                     Ok((stream, peer)) => {
-                        info!("WebSocket connection from {}", peer);
-                        let tx = audio_tx.clone();
-                        let event_rx = event_tx.subscribe();
+                        let session = session.clone();
                         clients.spawn(async move {
-                            if let Err(e) = handle_connection(stream, tx, event_rx).await {
+                            if let Err(e) = handle_connection(stream, &*session).await {
                                 warn!("WebSocket client {} error: {}", peer, e);
                             }
-                            info!("WebSocket client {} disconnected", peer);
                         });
                     }
                     Err(e) => error!("WebSocket accept error: {}", e),
@@ -70,10 +73,9 @@ fn spawn_server(
     })
 }
 
-async fn handle_connection(
+async fn handle_connection<F: std::future::Future<Output = ()>>(
     stream: tokio::net::TcpStream,
-    audio_tx: mpsc::Sender<Vec<f32>>,
-    mut event_rx: broadcast::Receiver<StreamingEvent>,
+    session: &impl Fn() -> anyhow::Result<Session<F>>,
 ) -> anyhow::Result<()> {
     let config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig {
         max_message_size: Some(64 * 1024),
@@ -81,6 +83,18 @@ async fn handle_connection(
         ..Default::default()
     };
     let ws_stream = tokio_tungstenite::accept_async_with_config(stream, Some(config)).await?;
+    let (audio_tx, event_rx, process) = session()?;
+    tokio::select! {
+        result = exchange(ws_stream, audio_tx, event_rx) => result,
+        () = process => Ok(()),
+    }
+}
+
+async fn exchange(
+    ws_stream: tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+    audio_tx: mpsc::Sender<Vec<f32>>,
+    mut event_rx: broadcast::Receiver<StreamingEvent>,
+) -> anyhow::Result<()> {
     let (mut write, mut read) = ws_stream.split();
 
     let mut session_active = false;
@@ -179,7 +193,10 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
 
-        let handle = spawn_server(listener, audio_tx, event_tx.clone());
+        let events = event_tx.clone();
+        let handle = spawn_server(listener, move || {
+            Ok((audio_tx.clone(), events.subscribe(), std::future::pending()))
+        });
 
         (port, audio_rx, event_tx, handle)
     }
@@ -207,6 +224,52 @@ mod tests {
 
     /// Core protocol: start → binary PCM → end. Validates that audio arrives as f32 samples
     /// and that the "end" message flushes silence into the pipeline.
+    #[tokio::test]
+    async fn concurrent_connections_have_private_audio_and_replies() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = spawn_server(listener, || {
+            let (tx, mut audio) = crate::pipeline::audio_channel();
+            let (events, rx) = broadcast::channel(8);
+            Ok((tx, rx, async move {
+                while let Some(samples) = audio.recv().await {
+                    let _ = events.send(StreamingEvent::SegmentCompleted {
+                        text: samples[0].to_string(),
+                        duration_ms: 1,
+                        audio_path: None,
+                    });
+                }
+            }))
+        });
+        let (mut a, mut first) = connect_client(port).await;
+        let (mut b, mut second) = connect_client(port).await;
+        for (writer, sample) in [(&mut a, 16384i16), (&mut b, -16384i16)] {
+            writer
+                .send(Message::Text(r#"{"type":"start"}"#.into()))
+                .await
+                .unwrap();
+            writer
+                .send(Message::Binary(sample.to_le_bytes().to_vec()))
+                .await
+                .unwrap();
+        }
+        for (reader, expected) in [(&mut first, "0.5"), (&mut second, "-0.5")] {
+            let msg = tokio::time::timeout(std::time::Duration::from_secs(2), reader.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let json: serde_json::Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
+            assert_eq!(json["SegmentCompleted"]["text"], expected);
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(50), reader.next())
+                    .await
+                    .is_err()
+            );
+        }
+        server.abort();
+    }
+
     #[tokio::test]
     async fn test_ws_start_send_pcm_end() {
         let (port, mut audio_rx, _event_tx, handle) = setup_server().await;

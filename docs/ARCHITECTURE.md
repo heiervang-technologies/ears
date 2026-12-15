@@ -116,7 +116,7 @@ A `spawn_blocking` reader thread reads 1600-sample chunks (100ms at 16kHz) from 
 
 ### WebSocket Input
 
-`ws-listen` mode (`src/ws_input.rs`) accepts WebSocket connections instead of using `pw-record`. Clients send a `{"type": "start", ...}` text frame followed by binary frames of raw s16le PCM audio. The audio is converted to `f32` and fed into the same streaming engine pipeline. Events are echoed back to the WebSocket client as JSON text frames. This mode uses a separate IPC socket (default `$XDG_RUNTIME_DIR/ears-ws.sock`) to avoid conflicting with the desktop instance. Clients can override the socket path with `--socket`.
+`ws-listen` mode (`src/ws_input.rs`) accepts WebSocket connections instead of using `pw-record`. Clients send a `{"type": "start", ...}` text frame followed by binary frames of raw s16le PCM audio. The listener defaults to `127.0.0.1:8765`. Each connection owns its audio queue, streaming engine and event channel. Send an `end` frame and wait for the final result before disconnecting. Closing the connection cancels pending work. Events are echoed back to the WebSocket client as JSON text frames. This mode uses a separate IPC socket (default `$XDG_RUNTIME_DIR/ears-ws.sock`) to avoid conflicting with the desktop instance. Clients can override the socket path with `--socket`.
 
 ## 4. VAD Pipeline
 
@@ -294,7 +294,7 @@ The `ears auto-enter` CLI command uses `ipc::send_command("toggle-auto-enter")` 
 
 ### WebSocket IPC
 
-When running in `ws-listen` mode, events are also echoed back to connected WebSocket clients as JSON text frames. The WS server uses a separate IPC socket path (default `$XDG_RUNTIME_DIR/ears-ws.sock`) to avoid conflicts with the desktop instance. Integrations can specify a custom socket path via the `--socket` flag.
+When running in `ws-listen` mode, each event goes back to its originating WebSocket connection as JSON text frames. The WS server publishes events from all connections to a separate IPC socket path (default `$XDG_RUNTIME_DIR/ears-ws.sock`) to avoid conflicts with the desktop instance. Integrations can specify a custom socket path via the `--socket` flag.
 
 ## 7. TUI Architecture
 
@@ -572,8 +572,8 @@ Logs are written to `$XDG_RUNTIME_DIR/ears/debug.log` using `tracing_subscriber`
 
 Default levels (no `RUST_LOG`): `info` for ears, `warn` for ONNX Runtime (`ort`).
 
-- **INFO and above**: what diagnosing missed speech needs. Start of a long-running mode (`ears`, `ears vad`, `ears ghost`, `ears ws-listen`), capture start/stop/restart, VAD state transitions, utterance ends, segments kept, dropped or discarded, transcription results and timings, transcription errors, health changes.
-- **DEBUG**: per-invocation lines from short-lived subcommands (`ears typing status` from a status bar would otherwise write two lines every couple of seconds), the temporary file behind each transcription request, the 1 Hz health snapshot, and repeats of a microphone quality state already logged in the last 10 minutes (a level hovering at a threshold flips it every few seconds; `vad-health.json` always has the current state).
+- **INFO and above**: what diagnosing missed speech needs. Start of a long-running mode (`ears`, `ears vad`, `ears ghost`, `ears ws-listen`), capture start/stop/restart, VAD state transitions, utterance ends, segments kept, dropped or discarded, transcription timings, transcription errors, health changes.
+- **DEBUG**: potentially sensitive transcript text, per-invocation lines from short-lived subcommands (`ears typing status` from a status bar would otherwise write two lines every couple of seconds), the temporary file behind each transcription request, the 1 Hz health snapshot, and repeats of a microphone quality state already logged in the last 10 minutes (a level hovering at a threshold flips it every few seconds; `vad-health.json` always has the current state).
 
 `RUST_LOG` replaces the ears levels and takes the usual `tracing_subscriber` directives: `RUST_LOG=debug` for everything, `RUST_LOG=info,ears::health=debug` for one module. `ort` stays at `warn` unless `RUST_LOG` names it (`RUST_LOG=info,ort=info`). The level is read at startup, per process.
 

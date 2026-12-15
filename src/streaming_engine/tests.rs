@@ -693,7 +693,7 @@ fn kept_segment_audio_is_a_16k_mono_wav_of_the_samples() {
 #[test]
 fn kept_segment_audio_is_bounded() {
     let dir = tempfile::tempdir().unwrap();
-    let unrelated = dir.path().join("notes.wav");
+    let unrelated = dir.path().join("utterance_family.wav");
     std::fs::write(&unrelated, b"x").unwrap();
     let mut paths = Vec::new();
     for _ in 0..KEEP_AUDIO_MAX + 3 {
@@ -701,20 +701,23 @@ fn kept_segment_audio_is_bounded() {
         // Distinct mtimes so "oldest" is well defined.
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
-    let kept = std::fs::read_dir(dir.path())
-        .unwrap()
-        .filter(|e| {
-            e.as_ref()
-                .unwrap()
-                .file_name()
-                .to_string_lossy()
-                .starts_with("utterance_")
-        })
+    let kept = paths
+        .iter()
+        .filter(|p| std::path::Path::new(p).exists())
         .count();
     assert_eq!(kept, KEEP_AUDIO_MAX);
     assert!(!std::path::Path::new(&paths[0]).exists(), "oldest pruned");
     assert!(std::path::Path::new(paths.last().unwrap()).exists());
-    assert!(unrelated.exists(), "only our clips are pruned");
+    assert_eq!(std::fs::read(&unrelated).unwrap(), b"x");
+    let original = paths.last().unwrap();
+    let link = dir.path().join("utterance_link.wav");
+    std::os::unix::fs::symlink(original, &link).unwrap();
+    let marker = xattr::get(original, CLIP_OWNER).unwrap().unwrap();
+    xattr::set(&unrelated, CLIP_OWNER, &marker).unwrap();
+    prune_kept_audio(dir.path(), 0);
+    assert!(link.is_symlink());
+    assert!(unrelated.exists());
+    assert!(!std::path::Path::new(original).exists());
 }
 
 #[test]

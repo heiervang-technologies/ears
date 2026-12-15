@@ -1121,7 +1121,7 @@ impl StreamingEngine {
                     }
                 };
                 if needs_check && heard == Some(false) {
-                    info!("Dropping {:?}: the model hears no speech", text);
+                    debug!("Dropping {:?}: the model hears no speech", text);
                     Err(crate::whisper::WhisperError::EmptyTranscription)
                 } else {
                     if final_by == "final" {
@@ -1204,13 +1204,13 @@ impl StreamingEngine {
             match say_echo::check(&transcript, &said, now, self.say_playing.as_deref()) {
                 Echo::None => transcript,
                 Echo::All => {
-                    info!("Heard an agent's say, dropped: {:?}", transcript);
+                    debug!("Heard an agent's say, dropped: {:?}", transcript);
                     self.ghost_clear();
                     self.discard("an agent speaking");
                     return Ok(());
                 }
                 Echo::Part(rest) => {
-                    info!("Cut an agent's say from {:?}: {:?}", transcript, rest);
+                    debug!("Cut an agent's say from {:?}: {:?}", transcript, rest);
                     rest
                 }
             }
@@ -1240,7 +1240,7 @@ impl StreamingEngine {
                 .iter()
                 .find(|language| crate::wake::sounds_like(language, heard))
             {
-                info!("Heard {}, standing by: {:?}", language, transcript);
+                debug!("Heard {}, standing by: {:?}", language, transcript);
                 self.apply_wake(crate::wake::Wake::Off, &transcript);
                 return Ok(());
             }
@@ -1355,7 +1355,7 @@ impl StreamingEngine {
             return Ok(());
         }
 
-        info!("Transcribed: {}", transcript);
+        debug!("Transcribed: {}", transcript);
         // What was said, commands included: viewers see why a key was pressed.
         self.subtitle_finished(&transcript);
 
@@ -1373,7 +1373,7 @@ impl StreamingEngine {
             None => match self.commands.parse_tail(&transcript) {
                 Some((body, crate::commands::Command::Literal(_))) => body,
                 Some((body, command)) => {
-                    info!("Ends in {} ({:?})", command.label(), transcript);
+                    debug!("Ends in {} ({:?})", command.label(), transcript);
                     tail = Some((command, transcript, Instant::now()));
                     body
                 }
@@ -1392,7 +1392,7 @@ impl StreamingEngine {
         };
         if self.typing_mode != TypingMode::None && !self.typing_suspended && !guided_command {
             if tail.is_none() && self.commands.steer(&transcript).await {
-                info!("Steered: {}", transcript);
+                debug!("Steered: {}", transcript);
                 self.subtitle_command(&transcript);
                 self.ghost_accept(&transcript).await;
                 self.send_event(StreamingEvent::VoiceCommand {
@@ -1610,7 +1610,7 @@ impl StreamingEngine {
             // Enter submitted (or a key changed) what was typed: nothing
             // before this point can be scratched any more.
             self.undo_marks.clear();
-            info!("Voice command: {} ({:?})", command.label(), heard);
+            debug!("Voice command: {} ({:?})", command.label(), heard);
             crate::desktop::AudioFeedback::beep_done().ok();
             self.send_event(StreamingEvent::VoiceCommand {
                 name: command.label(),
@@ -1641,7 +1641,7 @@ impl StreamingEngine {
         }
         match crate::commands::spawn_detached(argv) {
             Ok(pid) => {
-                info!(
+                debug!(
                     "Voice command: {} ran {:?} (pid {}, {:?})",
                     command.label(),
                     argv,
@@ -1793,7 +1793,7 @@ impl StreamingEngine {
             });
         if self.handle_typing_outcome(outcome, start) {
             self.forget_typed_after(cut);
-            info!(
+            debug!(
                 "Voice command: {}, {} characters ({:?})",
                 command.label(),
                 chars,
@@ -2137,6 +2137,21 @@ impl StreamingEngine {
 /// Most kept utterance clips retained in a keep-audio directory.
 pub const KEEP_AUDIO_MAX: usize = 32;
 
+// Only prune files marked by the writer. A copied attribute on a different
+// inode, an unmarked legacy recording and a symlink must all be left alone.
+const CLIP_OWNER: &str = "user.ears.clip";
+
+fn clip_identity(metadata: &std::fs::Metadata) -> String {
+    use std::os::unix::fs::MetadataExt;
+    format!("{}:{}", metadata.dev(), metadata.ino())
+}
+
+fn owned_clip(path: &std::path::Path) -> Option<std::fs::Metadata> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    (meta.is_file() && xattr::get(path, CLIP_OWNER).ok()?? == clip_identity(&meta).as_bytes())
+        .then_some(meta)
+}
+
 /// Write a kept utterance clip into `dir` and prune the oldest beyond
 /// [`KEEP_AUDIO_MAX`]. Failure only costs the audio: the transcript is still
 /// delivered, without `audio_path`.
@@ -2153,6 +2168,11 @@ fn keep_segment_audio(dir: &std::path::Path, samples: &[f32]) -> Option<String> 
             .suffix(".wav")
             .tempfile_in(dir)?;
         write_wav(file.path(), samples)?;
+        use xattr::FileExt;
+        file.as_file().set_xattr(
+            CLIP_OWNER,
+            clip_identity(&file.as_file().metadata()?).as_bytes(),
+        )?;
         file.keep().map(|(_, path)| path).map_err(|e| e.error)
     });
     match kept {
@@ -2180,14 +2200,16 @@ fn prune_kept_audio(dir: &std::path::Path, keep: usize) {
                     .and_then(|n| n.to_str())
                     .is_some_and(|n| n.starts_with("utterance_"))
         })
-        .filter_map(|p| Some((std::fs::metadata(&p).ok()?.modified().ok()?, p)))
+        .filter_map(|p| Some((owned_clip(&p)?.modified().ok()?, p)))
         .collect();
     if clips.len() <= keep {
         return;
     }
     clips.sort();
     for (_, old) in &clips[..clips.len() - keep] {
-        let _ = std::fs::remove_file(old);
+        if owned_clip(old).is_some() {
+            let _ = std::fs::remove_file(old);
+        }
     }
 }
 
@@ -2476,7 +2498,7 @@ impl StreamingEngine {
     /// Switch to the mode the LED shows in `colour` ([`crate::colour_mode`]).
     async fn switch_to_colour(&mut self, colour: crate::colour_mode::Colour, heard: &str) {
         use crate::colour_mode::Colour;
-        info!(
+        debug!(
             "Colour word {:?}: switching to {} ({})",
             heard,
             colour.label(),
@@ -2597,7 +2619,7 @@ impl StreamingEngine {
             && decision.other
             && words >= if decision.exact { 1 } else { 2 })
         .then(|| said.to_string());
-        info!(
+        debug!(
             "Decision {:?}: heard {:?} as {:?} by {}{}",
             decision.question,
             said,
@@ -2795,7 +2817,7 @@ impl StreamingEngine {
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_else(|_| "ears".into());
         match crate::commands::spawn_detached(&[ears, "look".into(), heard.to_string()]) {
-            Ok(pid) => info!("Looking for {:?} (pid {})", heard, pid),
+            Ok(pid) => debug!("Looking for {:?} (pid {})", heard, pid),
             Err(e) => {
                 warn!("Cannot start ears look: {}", e);
                 crate::desktop::AudioFeedback::beep_error().ok();
@@ -2942,7 +2964,7 @@ impl StreamingEngine {
                     .join(", ")
             })
         };
-        info!(
+        debug!(
             "Command mode: {:?} by {} in {:?} (heard {:?}; audio: {}; text: {})",
             outcome,
             hearing.by.unwrap_or("-"),

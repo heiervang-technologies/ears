@@ -220,7 +220,11 @@ ShellRoot {
                                 Text {
                                     id: badgeTxt
                                     anchors.centerIn: parent
-                                    text: root.live ? ("−" + root.live.e2e_reduction_pct.toFixed(0) + "% E2E · " + root.fmtX(root.live.e2e_speedup) + " FASTER") : ""
+                                    text: {
+                                        if (!root.live || !root.live.n_utterances) return "WAITING FOR SPEECH";
+                                        const change = Math.round(-root.live.e2e_reduction_pct);
+                                        return "E2E " + (change > 0 ? "+" : "") + change + "% VS BASELINE";
+                                    }
                                     color: LiveTheme.ok
                                     font { family: LiveTheme.fontMono; pixelSize: 11; weight: Font.Bold; letterSpacing: 0.8 }
                                 }
@@ -264,7 +268,7 @@ ShellRoot {
                         k: 0.92
                         tone: LiveTheme.cyan
                         label: "E2E REACTION SCORE (TO 150ms FLOOR)"
-                        detail: root.live ? (Math.round(root.live.baseline_combined_e2e_ms) + " → " + Math.round(root.live.current_combined_e2e_ms) + " ms") : ""
+                        detail: root.live && root.live.n_utterances ? (Math.round(root.live.baseline_combined_e2e_ms) + " → " + Math.round(root.live.current_combined_e2e_ms) + " ms") : ""
                         value: root.live ? Math.max(0, Math.min(1, root.live.responsiveness_score / 100)) : 0
                     }
                     ProgressRail {
@@ -272,7 +276,7 @@ ShellRoot {
                         k: 0.92
                         tone: LiveTheme.ok
                         label: "POST-SPEECH ENGINE SCORE (TO 5ms FLOOR)"
-                        detail: root.live ? (Math.round(root.live.baseline_combined_proc_ms) + " → " + root.fmtMs(root.live.current_combined_proc_ms) + " · " + root.fmtX(root.live.proc_speedup)) : ""
+                        detail: root.live && root.live.n_utterances ? (Math.round(root.live.baseline_combined_proc_ms) + " → " + root.fmtMs(root.live.current_combined_proc_ms) + " · " + root.fmtX(root.live.proc_speedup)) : ""
                         value: root.live ? Math.max(0, Math.min(1, root.live.processing_score / 100)) : 0
                     }
                 }

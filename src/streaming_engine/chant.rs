@@ -193,7 +193,7 @@ impl StreamingEngine {
             let by_words = hearing.named.as_ref().is_some_and(|n| n.0 == i);
             journal.chant(Some(&name), &hearing.heard, by_words, &readings);
         }
-        info!("Chant: {:?} fires {} ({:?})", hearing.heard, name, effect);
+        debug!("Chant: {:?} fires {} ({:?})", hearing.heard, name, effect);
         self.chant_show(live, &hearing.heard, Some(name.clone()), false);
         self.subtitle_fired(&hearing.heard, &name);
         self.fire_effect(&name, effect).await;
@@ -254,7 +254,7 @@ impl StreamingEngine {
             // The breath's firing (or something else) left chant mode.
             _ => return,
         };
-        info!("Chant: {:?} fired nothing (nearest {:?})", heard, nearest);
+        debug!("Chant: {:?} fired nothing (nearest {:?})", heard, nearest);
         self.chant_show(false, &heard, None, true);
         self.discard("no action is a confident match");
         self.subtitle_missed(&heard, nearest.as_deref());

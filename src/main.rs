@@ -1188,7 +1188,7 @@ async fn handle_vad(config: &Config, ghost: bool, action: Option<VadAction>) -> 
                     duration_ms,
                     ..
                 } => {
-                    tracing::info!("Segment: \"{}\" ({}ms)", text, duration_ms);
+                    tracing::info!("Segment completed ({}ms)", duration_ms);
                     if save_to_clipboard && !text.is_empty() {
                         TextInput::copy_to_clipboard(&text);
                     }
@@ -1476,152 +1476,94 @@ async fn handle_ws_listen(
         .await
         .map_err(|e| anyhow::anyhow!("Whisper server health check failed: {}", e))?;
 
-    // Audio channel — WebSocket server writes here, engine reads
-    let (audio_tx, mut audio_rx) = ears::pipeline::audio_channel();
-
-    // Broadcast channel for streaming events — shared by IPC server and WebSocket echo
+    // The local IPC observer sees all sessions. Each socket receives only
+    // events from its own decoder, including finals after the end frame.
     let (ipc_tx, ipc_rx) = tokio::sync::broadcast::channel(100);
+    let config = config.clone();
+    let ws_handle = ears::ws_input::start_ws_server(host, port, move || {
+        let (audio_tx, mut audio_rx) = ears::pipeline::audio_channel();
+        let (client_tx, client_rx) = tokio::sync::broadcast::channel(100);
+        let ipc_tx = ipc_tx.clone();
+        // Create streaming engine
+        let streaming_config = ears::streaming::StreamingConfig::default();
+        let vad_config = ears::vad::VadConfig::from_settings(&config.vad);
+        let typing_config = ears::progressive_typing::ProgressiveTypingConfig::default();
+        let temp_dir = config.state_dir.clone();
+        let mut engine = ears::streaming_engine::StreamingEngine::new(
+            whisper_client.clone(),
+            streaming_config,
+            vad_config,
+            typing_config,
+            temp_dir,
+        )
+        .map_err(|e| anyhow::anyhow!("Failed to create streaming engine: {}", e))?;
 
-    // Start WebSocket server (echoes events back to connected clients)
-    let ws_handle = ears::ws_input::start_ws_server(host, port, audio_tx, ipc_tx.clone()).await?;
-
-    // Create streaming engine
-    let streaming_config = ears::streaming::StreamingConfig::default();
-    let vad_config = ears::vad::VadConfig::from_settings(&config.vad);
-    let typing_config = ears::progressive_typing::ProgressiveTypingConfig::default();
-    let temp_dir = config.state_dir.clone();
-    let mut engine = ears::streaming_engine::StreamingEngine::new(
-        whisper_client,
-        streaming_config,
-        vad_config,
-        typing_config,
-        temp_dir,
-    )
-    .map_err(|e| anyhow::anyhow!("Failed to create streaming engine: {}", e))?;
-
-    let (event_tx, mut event_rx) =
-        tokio::sync::mpsc::unbounded_channel::<ears::streaming_engine::StreamingEvent>();
-    engine.set_event_sender(event_tx.clone());
-    engine.set_keep_audio_dir(keep_audio);
-    if live {
-        // Typing is off below and the claim is held, so the ghost machinery
-        // never draws into a window: every partial is published as an event
-        // instead (`ghost_poll_partials`, the muted + claimed branch).
-        engine.set_continuous(continuous);
-        engine.set_ghost(true);
-        engine.set_claimed(true);
-    }
-    if say_echo {
-        engine.set_say_echo(ears::say_echo::SayEchoConfig {
-            enabled: true,
-            ..config.say_echo.clone()
-        });
-    }
-
-    // Disable typing for ws-listen — only emit IPC events, never type into windows
-    {
-        let (_settings_tx, mut settings_rx) =
-            tokio::sync::watch::channel(ears::tui::TypingSettings {
-                progressive_typing: false,
-                auto_correction: false,
-                typing_mode: ears::TypingMode::None,
-                auto_enter: false,
-                text_filters: config.text_filters.clone(),
-                language: config.language.clone(),
-                guided_grammar: config.active_grammar(),
-                ghost: false,
-                claimed: false,
-                wake: None,
-                command: None,
-                colour: None,
+        let (event_tx, mut event_rx) =
+            tokio::sync::mpsc::unbounded_channel::<ears::streaming_engine::StreamingEvent>();
+        engine.set_event_sender(event_tx);
+        engine.set_keep_audio_dir(keep_audio.clone());
+        if live {
+            // Typing is off below and the claim is held, so the ghost machinery
+            // never draws into a window: every partial is published as an event
+            // instead (`ghost_poll_partials`, the muted + claimed branch).
+            engine.set_continuous(continuous.clone());
+            engine.set_ghost(true);
+            engine.set_claimed(true);
+        }
+        if say_echo {
+            engine.set_say_echo(ears::say_echo::SayEchoConfig {
+                enabled: true,
+                ..config.say_echo.clone()
             });
-        // Apply initial settings
-        let s = settings_rx.borrow_and_update().clone();
-        engine.set_typing_enabled(
-            s.progressive_typing,
-            s.auto_correction,
-            s.typing_mode,
-            s.auto_enter,
-        );
-        engine.set_text_filters(s.text_filters, s.language);
-        engine.set_guided_grammar(s.guided_grammar.clone());
-
-        // Shutdown channel
-        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-
-        // Audio processing task
-        let pipeline_handle = tokio::spawn(ears::pipeline::until_shutdown(
-            shutdown_rx,
-            async move {
-                loop {
-                    tokio::select! {
-                        audio = audio_rx.recv() => {
-                            match audio {
-                                Some(samples) => {
-                                    if let Err(e) = engine.process_audio(&samples).await {
-                                        tracing::warn!("Audio processing error: {}", e);
-                                    }
-                                }
-                                None => {
-                                    tracing::debug!("Audio channel closed");
-                                    break;
-                                }
-                            }
-                        }
-                        Ok(()) = settings_rx.changed() => {
-                            let s = settings_rx.borrow_and_update().clone();
-                            engine.set_typing_enabled(s.progressive_typing, s.auto_correction, s.typing_mode, s.auto_enter);
-                            engine.set_text_filters(s.text_filters, s.language);
-                            engine.set_guided_grammar(s.guided_grammar.clone());
-                        }
-                    }
-                }
-            },
-        ));
-
-        // IPC server on custom socket path (avoids conflict with desktop ears)
-        let ipc_server = ears::ipc::start_ipc_server_at(socket_path.clone(), ipc_rx);
-
-        let ws_save_to_clipboard = config.save_to_clipboard;
-        tokio::spawn(async move {
-            while let Some(event) = event_rx.recv().await {
-                let _ = ipc_tx.send(event.clone());
-                match event {
-                    ears::streaming_engine::StreamingEvent::SegmentCompleted {
-                        text,
-                        duration_ms,
-                        ..
-                    } => {
-                        tracing::info!("Segment: \"{}\" ({}ms)", text, duration_ms);
-                        if ws_save_to_clipboard && !text.is_empty() {
-                            TextInput::copy_to_clipboard(&text);
-                        }
-                    }
-                    ears::streaming_engine::StreamingEvent::Error(msg) => {
-                        tracing::warn!("Streaming error: {}", msg);
-                    }
-                    _ => {}
-                }
-            }
-        });
-
-        eprintln!("WebSocket VAD listening on ws://{}:{}", host, port);
-
-        // Wait for signal
-        use tokio::signal::unix::{signal, SignalKind};
-        let mut sigterm = signal(SignalKind::terminate())?;
-        let mut sigint = signal(SignalKind::interrupt())?;
-
-        tokio::select! {
-            _ = sigterm.recv() => {}
-            _ = sigint.recv() => {}
         }
 
-        let _ = shutdown_tx.send(true);
-        ears::pipeline::join_stopped(pipeline_handle).await;
-        ws_handle.abort();
-        ipc_server.shutdown().await;
+        engine.set_typing_enabled(false, false, ears::TypingMode::None, false);
+        engine.set_text_filters(config.text_filters.clone(), config.language.clone());
+        engine.set_guided_grammar(config.active_grammar());
+        let copy = config.save_to_clipboard;
+        let process = async move {
+            let decode = async move {
+                while let Some(samples) = audio_rx.recv().await {
+                    if let Err(e) = engine.process_audio(&samples).await {
+                        tracing::warn!("Audio processing error: {}", e);
+                    }
+                }
+            };
+            let forward = async move {
+                while let Some(event) = event_rx.recv().await {
+                    if let ears::streaming_engine::StreamingEvent::SegmentCompleted {
+                        text, ..
+                    } = &event
+                    {
+                        if copy && !text.is_empty() {
+                            TextInput::copy_to_clipboard(text);
+                        }
+                    }
+                    let _ = ipc_tx.send(event.clone());
+                    let _ = client_tx.send(event);
+                }
+            };
+            tokio::join!(decode, forward);
+        };
+        Ok((audio_tx, client_rx, process))
+    })
+    .await?;
+    let ipc_server = ears::ipc::start_ipc_server_at(socket_path, ipc_rx);
+    eprintln!("WebSocket VAD listening on ws://{}:{}", host, port);
+
+    // Wait for signal
+    use tokio::signal::unix::{signal, SignalKind};
+    let mut sigterm = signal(SignalKind::terminate())?;
+    let mut sigint = signal(SignalKind::interrupt())?;
+
+    tokio::select! {
+        _ = sigterm.recv() => {}
+        _ = sigint.recv() => {}
     }
+
+    ws_handle.abort();
+    let _ = ws_handle.await;
+    ipc_server.shutdown().await;
 
     Ok(())
 }
@@ -1942,9 +1884,8 @@ async fn stop_and_transcribe(
     match result {
         Ok(text) if !text.is_empty() => {
             tracing::info!(
-                "Transcription completed in {:?}: {}",
-                transcribe_start.elapsed(),
-                text
+                "Transcription completed in {:?}",
+                transcribe_start.elapsed()
             );
 
             // Bash mode bypasses text filters — the grammar already guarantees

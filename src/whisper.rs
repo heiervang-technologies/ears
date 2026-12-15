@@ -377,7 +377,7 @@ impl WhisperClient {
         };
         match self.checked(path, None, verify, Some(context)).await {
             Ok(text) if !crate::cs::context::is_echo(&text, context) => return Ok(text),
-            Ok(text) => info!(
+            Ok(text) => debug!(
                 "The ASR wrote out the context ({:?}); again without it",
                 text
             ),
@@ -445,11 +445,11 @@ impl WhisperClient {
 
         if verify {
             if grammar.is_some() || heard != Some(true) {
-                info!("Dropping {:?}: not confirmed as speech", filtered);
+                debug!("Dropping {:?}: not confirmed as speech", filtered);
                 return Err(WhisperError::EmptyTranscription);
             }
         } else if needs_check && heard == Some(false) {
-            info!("Dropping {:?}: the model hears no speech", filtered);
+            debug!("Dropping {:?}: the model hears no speech", filtered);
             return Err(WhisperError::EmptyTranscription);
         }
 
@@ -722,11 +722,7 @@ impl WhisperClient {
 
         // Parse response
         let transcription: TranscriptionResponse = response.json().await?;
-        info!(
-            "Whisper API call completed in {:?}: \"{}\"",
-            start.elapsed(),
-            transcription.text
-        );
+        info!("Whisper API call completed in {:?}", start.elapsed());
 
         Ok(transcription.text)
     }
@@ -809,14 +805,13 @@ impl WhisperClient {
         // Reject degenerate runaway output (e.g. "lndirdirdir...") rather than
         // typing garbage into the user's terminal.
         if Self::looks_degenerate(text) {
-            warn!("Discarding degenerate grammar output: {:?}", text);
+            debug!("Discarding degenerate grammar output: {:?}", text);
             return Ok(String::new());
         }
 
         info!(
-            "Grammar-constrained call completed in {:?}: \"{}\"",
-            start.elapsed(),
-            text
+            "Grammar-constrained call completed in {:?}",
+            start.elapsed()
         );
 
         Ok(text.to_string())

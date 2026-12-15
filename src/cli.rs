@@ -88,8 +88,8 @@ pub enum Commands {
     /// Start WebSocket server for remote audio input (VAD pipeline)
     #[command(alias = "ws")]
     WsListen {
-        /// Host to bind to
-        #[arg(long, default_value = "0.0.0.0")]
+        /// Bind IP. Use only trusted networks (no authentication or TLS).
+        #[arg(long, default_value = "127.0.0.1")]
         host: String,
 
         /// Port to listen on
@@ -437,6 +437,14 @@ fn colour_arg(arg: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ws_listen_defaults_to_loopback() {
+        let cli = Cli::try_parse_from(["ears", "ws-listen"]).unwrap();
+        assert!(
+            matches!(cli.command, Some(Commands::WsListen { host, .. }) if host == "127.0.0.1")
+        );
+    }
 
     #[test]
     fn test_cli_cs() {

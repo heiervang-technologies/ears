@@ -1064,7 +1064,9 @@ RUST_LOG=info,ears::health=debug ears vad
 `ears vad` is a toggle: stop an existing VAD session before starting this way.
 The health snapshot is always available; debug logging is selected at startup.
 By default `debug.log` holds INFO and above (ONNX Runtime: warnings only);
-`RUST_LOG=debug` brings back the per-invocation and repeated lines. Levels are
+`RUST_LOG=debug` can include full transcripts. Treat debug logs as private.
+The optional responsiveness plot uses segment numbers for dictation. Older
+logs and previously generated metrics files may still contain spoken text. Levels are
 listed under Logging in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 Only one desktop VAD health owner may run per state directory. Starting another
 returns `desktop VAD health owner already active`; stop the existing desktop
@@ -1155,8 +1157,16 @@ package version in `Cargo.toml` is the canonical version.
 - Audio is sent to the configured whisper server only (defaults to localhost)
 - API keys are stored in `config.toml` (ensure appropriate file permissions)
 - Temporary audio files in `$XDG_RUNTIME_DIR` (cleared on logout)
-- No audio is saved permanently
-- No telemetry
+- The optional `ears ws-listen` service binds to `127.0.0.1:8765` by default.
+  Each connection has its own audio and transcript stream. Local IPC subscribers
+  still receive all sessions. The listener has no authentication or TLS.
+  For remote use, prefer an authenticated tunnel. An explicit `--host` can
+  expose the service to other machines.
+- `ears ws-listen --keep-audio DIR` persists up to 32 marked WAV clips.
+  Cleanup leaves older unmarked files alone. Use a private directory on a
+  filesystem with user extended attributes. If marking fails, Ears logs a
+  warning and delivers the transcript without a saved clip.
+- Responsiveness metrics stay local.
 
 ## License
 
