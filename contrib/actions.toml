@@ -111,12 +111,12 @@ text = ["close", "close window", "close it", "close this window", "kill window"]
 [[action]]
 name = "ui-bigger"
 keys = "ctrl+equal"
-text = ["inflate", "expand ui", "bigger ui", "increase widget size", "bigger widgets", "bigger text", "make it bigger", "control plus"]
+text = ["inflate", "inflate ui", "expand ui", "make ui bigger", "bigger ui", "increase widget size", "bigger widgets", "bigger text", "control plus"]
 
 [[action]]
 name = "ui-smaller"
 keys = "ctrl+minus"
-text = ["deflate", "shrink ui", "smaller ui", "decrease widget size", "smaller widgets", "smaller text", "make it smaller", "control minus"]
+text = ["deflate", "deflate ui", "shrink ui", "make ui smaller", "smaller ui", "decrease widget size", "smaller widgets", "smaller text", "control minus"]
 
 [[action]]
 name = "ui-reset"
@@ -131,7 +131,7 @@ text = ["wider", "make it wider", "widen the window", "window wider", "super plu
 [[action]]
 name = "window-narrower"
 run = ["hyprctl", "dispatch", "resizeactive", "-100 0"]
-text = ["narrower", "make it narrower", "window narrower", "super minus"]
+text = ["narrower", "make it narrower", "window narrower"]
 
 [[action]]
 name = "window-taller"
@@ -141,4 +141,4 @@ text = ["taller", "make it taller", "window taller", "super shift plus"]
 [[action]]
 name = "window-shorter"
 run = ["hyprctl", "dispatch", "resizeactive", "0 -100"]
-text = ["shorter", "make it shorter", "window shorter", "super shift minus"]
+text = ["shorter", "make it shorter", "window shorter"]

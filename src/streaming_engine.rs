@@ -263,6 +263,8 @@ pub struct StreamingEngine {
     compose_command: Option<String>,
     /// Which helper has the buffer while dev mode is on.
     buffer: crate::dev::Buffer,
+    /// Utterances in a row the buffer's helper failed on.
+    buffer_failures: u32,
     /// Dev mode ended because the helper said so (the letter went off or
     /// was thrown away): its window still animates, so no `leave`.
     dev_ended_by_helper: bool,
@@ -431,6 +433,7 @@ impl StreamingEngine {
             dev_command: None,
             compose_command: None,
             buffer: crate::dev::Buffer::Letter,
+            buffer_failures: 0,
             dev_ended_by_helper: false,
             subtitles: None,
             decisions: None,
@@ -1325,6 +1328,10 @@ impl StreamingEngine {
             // misheard "tmux" is still tmux, "tmux attach" still `ts`.
             info!("Shell prompt: {:?} as {:?}", transcript, command);
             command
+        } else if self.mode.is_dev() {
+            // The dev letter and the command composer take the words as
+            // said: "wait 0.5 seconds", "run ls -la", a letter's own commas.
+            transcript.trim().to_string()
         } else {
             self.text_filters
                 .apply(&transcript, self.language.as_deref())
@@ -3072,8 +3079,25 @@ impl StreamingEngine {
         };
         let outcome = crate::dev::heard(&command, heard).await;
         info!("Dev mode: {:?} -> {:?}", heard, outcome);
+        if outcome == crate::dev::Heard::Failed {
+            self.buffer_failures += 1;
+        } else {
+            self.buffer_failures = 0;
+        }
         match outcome {
             crate::dev::Heard::Kept => {}
+            crate::dev::Heard::Failed
+                if self.buffer == crate::dev::Buffer::Compose && self.buffer_failures >= 2 =>
+            {
+                // A composer that keeps failing would swallow every word:
+                // back to command mode, where words work again.
+                warn!("Composer failed twice in a row: back to command mode");
+                self.buffer_failures = 0;
+                crate::desktop::AudioFeedback::beep_error().ok();
+                self.set_mode(crate::vad_mode::Mode::Dictation);
+                self.buffer = crate::dev::Buffer::Letter;
+                self.enter_command_mode("").await;
+            }
             crate::dev::Heard::Failed => {
                 crate::desktop::AudioFeedback::beep_error().ok();
             }

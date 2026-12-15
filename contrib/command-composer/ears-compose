@@ -36,7 +36,7 @@ Guesses come from your Hyprland bindings, your own actions, your apps and
 spoken keys; an AI guess (a command in ~/.config/ears/compose.toml,
 `infer = ["claude", "-p", "--model", "haiku"]`) is marked as one.
 """
-import datetime, difflib, glob, json, os, re, shlex, shutil, signal, subprocess, sys, tempfile, time
+import datetime, difflib, fcntl, glob, hashlib, json, os, re, shlex, shutil, signal, subprocess, sys, tempfile, time
 
 HOME = os.path.expanduser("~")
 CONFIG = os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config")
@@ -53,8 +53,12 @@ DRY = os.environ.get("EARS_COMPOSE_DRY") == "1"  # no window, no ears check, no 
 GENERATED_START = "# >>> hyprland bindings"
 GENERATED_END = "# <<< hyprland bindings"
 MAX_BACKUPS = 30
+# ears' built-in command-mode actions: a file action of the same name would replace them
+RESERVED = {"leave", "none", "wrong", "chant", "agent", "new-command", "edit-command", "delete-command",
+            "undo-command-change"}
+COLOUR_NAMES = {"orange", "blue", "yellow", "dev", "pink", "purple"}
 
-END = {"save", "save it", "save that", "done", "finish", "finished", "that's it", "that is it",
+END = {"save", "save it", "save that", "done", "finish", "finished", "that's it", "thats it", "that is it",
        "submit", "send", "send it", "keep it", "store it"}
 CANCEL = {"cancel", "cancel that", "never mind", "nevermind", "discard", "discard it", "scrap it",
           "scrap that", "forget it", "abort"}
@@ -64,7 +68,7 @@ SUGGEST = {"suggest", "guess", "infer", "figure it out", "what do you think", "a
            "think", "suggestions", "guess again", "ask ai", "ask the ai"}
 YES = {"yes", "yeah", "yep", "accept", "use that", "do that", "sounds good", "correct", "ok", "okay",
        "that one", "the first one"}
-TRY = {"try it", "test it", "try that", "test that", "run it", "try"}
+TRY = {"try it", "test it", "try that", "test that"}
 DELETE_YES = {"yes", "yes delete", "yes delete it", "delete it", "delete", "remove it", "confirm"}
 NUMBERS = {"one": 1, "won": 1, "first": 1, "two": 2, "to": 2, "too": 2, "second": 2, "three": 3,
            "third": 3, "four": 4, "for": 4, "fourth": 4, "five": 5, "fifth": 5}
@@ -200,27 +204,43 @@ def parse_step(text):
                  text.strip(), re.I)
     if m:
         return {"kind": "type", "value": m.group(1).strip()}
-    m = re.match(r"^(?:wait|pause|sleep)(?:\s+for)?(?:\s+(.+?))?(?:\s+seconds?)?$", t)
+    # numbers keep their point: from the words as said, not plain()
+    raw = re.sub(r"^\W*(?:(?:and then|then|and|first|next|after that|also)\s+)*", "", text.strip().lower()).rstrip(".!")
+    m = re.match(r"^(?:wait|pause|sleep)(?:\s+for)?(?:\s+(.+?))?(?:\s+seconds?)?$", raw)
     if m:
-        n = (m.group(1) or "half a").strip()
-        value = {"a": 1, "one": 1, "half a": 0.5, "half": 0.5, "a half": 0.5, "two": 2, "three": 3,
-                 "a moment": 0.5, "a bit": 0.5, "a sec": 1, "a second": 1}.get(n)
+        value = spoken_seconds((m.group(1) or "half a").strip())
         if value is None:
-            try:
-                value = float(n)
-            except ValueError:
-                return None
-        return {"kind": "wait", "value": min(float(value), 10.0)}
+            return None
+        return {"kind": "wait", "value": min(value, 10.0)}
     m = re.match(r"^(?:open|launch|start|open up)\s+(.+)$", t)
     if m:
         return {"kind": "open", "value": m.group(1)}
     m = re.match(r"^(?:focus|focus on|go to|switch to)\s+(.+)$", t)
     if m:
         return {"kind": "focus", "value": m.group(1)}
-    m = re.match(r"^(?:run|execute|run the command)\s+(.+)$", t)
+    m = re.match(r"^(?:run|execute|run the command)\s+(.+)$", raw)
     if m:
-        return {"kind": "run", "value": m.group(1).split()}
+        try:
+            argv = shlex.split(m.group(1))
+        except ValueError:
+            argv = m.group(1).split()
+        return {"kind": "run", "value": argv} if argv else None
     return None
+
+
+SECONDS = {"a": 1, "one": 1, "half a": 0.5, "half": 0.5, "a half": 0.5, "point five": 0.5, "zero point five": 0.5,
+           "two": 2, "three": 3, "four": 4, "five": 5, "one and a half": 1.5, "a moment": 0.5, "a bit": 0.5,
+           "a sec": 1, "a second": 1, "point two": 0.2, "point three": 0.3, "a quarter": 0.25, "quarter": 0.25}
+
+
+def spoken_seconds(n):
+    n = re.sub(r"\s+of a$", "", n.strip())
+    if n in SECONDS:
+        return float(SECONDS[n])
+    try:
+        return float(n)
+    except ValueError:
+        return None
 
 
 def effect_of(steps):
@@ -277,64 +297,90 @@ def read_actions():
         return ""
 
 
+def digest(text):
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
 def blocks(text):
-    """[(start, end, name, generated)] line ranges of each [[action]]."""
+    """[(start, end, name, generated)] line ranges of each [[action]], in file
+    order. A block ends at its last key line: comments and blank lines after
+    it belong to what follows. `generated`: it sits inside the Hyprland block."""
     lines = text.split("\n")
     out, gen, cur = [], False, None
     for i, line in enumerate(lines):
         s = line.strip()
+        boundary = s == "[[action]]" or (s.startswith("[") and not s.startswith("[[action]]")) \
+            or s.startswith(GENERATED_START) or s.startswith(GENERATED_END)
+        if boundary and cur:
+            out.append(cur)
+            cur = None
         if s.startswith(GENERATED_START):
             gen = True
-        if s == "[[action]]" or (s.startswith("[") and not s.startswith("[[action]]")) or \
-                s.startswith(GENERATED_START) or s.startswith(GENERATED_END):
-            if cur:
-                out.append(cur)
-                cur = None
-            if s == "[[action]]":
-                cur = [i, len(lines), None, gen]
-        elif cur:
+        elif s.startswith(GENERATED_END):
+            gen = False
+        if s == "[[action]]":
+            cur = [i, i + 1, None, gen]
+        elif cur and s and not s.startswith("#"):
             m = re.match(r'^name\s*=\s*"([^"]*)"', s)
             if m and cur[2] is None:
                 cur[2] = m.group(1)
             cur[1] = i + 1
-        if s.startswith(GENERATED_END):
-            gen = False
     if cur:
         out.append(cur)
-    # trim trailing blank lines from each block
-    res = []
-    for start, end, name, g in out:
-        while end > start + 1 and not lines[end - 1].strip():
-            end -= 1
-        res.append((start, end, name, g))
-    return res
+    return [tuple(b) for b in out]
 
 
 def load_specs():
-    try:
-        import tomllib
-        data = tomllib.loads(read_actions())
-    except Exception:
-        return []
-    specs = data.get("action", [])
-    gen = {b[2] for b in blocks(read_actions()) if b[3]}
-    for s in specs:
-        s["_generated"] = s.get("name") in gen
+    """Every action as written, in file order, each with `_block` (its index
+    in blocks()) and `_generated`. Of two with one name, ears runs the later."""
+    import tomllib
+    text = read_actions()
+    lines = text.split("\n")
+    specs = []
+    for k, (start, end, name, gen) in enumerate(blocks(text)):
+        try:
+            spec = tomllib.loads("\n".join(lines[start + 1:end]))
+        except Exception:
+            continue
+        spec["_block"], spec["_generated"] = k, gen
+        specs.append(spec)
     return specs
+
+
+def live_specs():
+    """The actions ears runs: the last of each name."""
+    specs = load_specs()
+    last = {spec.get("name"): spec for spec in specs}
+    return [s for s in specs if last.get(s.get("name")) is s]
 
 
 def toml_str(s):
     return json.dumps(s, ensure_ascii=False)
 
 
-def render(name, phrases, effect, note):
+def toml_value(v):
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, (int, float)):
+        return str(v)
+    if isinstance(v, list):
+        return "[" + ", ".join(toml_value(x) for x in v) + "]"
+    return toml_str(v)
+
+
+def render(name, phrases, effect, note, keep=None):
+    """An [[action]] block. `keep`: the keys of the action being edited that
+    the form does not know (exact, rest, ...), carried over unchanged."""
     kind, value = effect
     lines = ["[[action]]", f"# {note}", f"name = {toml_str(name)}"]
     if kind == "keys":
         lines.append(f"keys = {toml_str(value)}")
     else:
-        lines.append("run = [" + ", ".join(toml_str(a) for a in value) + "]")
-    lines.append("text = [" + ", ".join(toml_str(p) for p in phrases) + "]")
+        lines.append("run = " + toml_value(list(value)))
+    lines.append("text = " + toml_value(list(phrases)))
+    for k, v in (keep or {}).items():
+        if k not in ("name", "keys", "run", "text") and not k.startswith("_"):
+            lines.append(f"{k} = {toml_value(v)}")
     return "\n".join(lines)
 
 
@@ -351,7 +397,23 @@ def backup():
     return path
 
 
-def write_checked(text, what):
+def history():
+    try:
+        with open(os.path.join(KEEP, "history.jsonl")) as f:
+            return [json.loads(l) for l in f if l.strip()]
+    except (OSError, ValueError):
+        return []
+
+
+def write_history(items):
+    os.makedirs(KEEP, exist_ok=True)
+    tmp = os.path.join(KEEP, ".history.tmp")
+    with open(tmp, "w") as f:
+        f.writelines(json.dumps(h) + "\n" for h in items)
+    os.replace(tmp, os.path.join(KEEP, "history.jsonl"))
+
+
+def write_checked(text, what, log=True):
     """Write actions.toml; put the old one back if it does not read. Returns an error or None."""
     try:
         import tomllib
@@ -370,10 +432,15 @@ def write_checked(text, what):
             if saved:
                 shutil.copy2(saved, ACTIONS)
             return "ears could not read it: " + (r.stderr.strip().splitlines() or ["?"])[-1]
-    os.makedirs(KEEP, exist_ok=True)
-    with open(os.path.join(KEEP, "history.jsonl"), "a") as f:
-        f.write(json.dumps({"at": time.time(), "what": what, "backup": saved}) + "\n")
+    if log:
+        # `after`: what the file was once this change was made. Undo puts the
+        # backup back only while the file is still exactly that.
+        write_history(history() + [{"at": time.time(), "what": what, "backup": saved, "after": digest(text)}])
     return None
+
+
+def reserved(name):
+    return name in RESERVED or name in COLOUR_NAMES
 
 
 def save_action(st):
@@ -384,77 +451,138 @@ def save_action(st):
     lines = text.split("\n")
     bs = blocks(text)
     target = st.get("target")
-    existing = [b for b in bs if b[2] == target] if target else []
-    if not target and any(b[2] == name for b in bs):
+    keep = st.get("keep") or {}
+    if reserved(name) and name != target:
+        name = f"{name}-mine"
+    taken = {b[2] for b in bs}
+    if name != target and name in taken:
         n = 2
-        while any(b[2] == f"{name}-{n}" for b in bs):
+        while f"{name}-{n}" in taken:
             n += 1
         name = f"{name}-{n}"
-    block = render(name, st["phrases"], effect, note).split("\n")
-    if existing and not existing[0][3]:
-        start, end, _, _ = existing[0]
+    block = render(name, st["phrases"], effect, note, keep).split("\n")
+    at = st.get("block")
+    mine = bs[at] if at is not None and at < len(bs) and bs[at][2] == target else None
+    if mine and not mine[3]:
+        start, end, _, _ = mine
         lines[start:end] = block
         what = f"edited {target}" + (f" (now {name})" if name != target else "")
-    elif existing:
-        # A generated action: its block is rewritten by ears-hypr-actions, so
-        # the change goes after it, where the later one of a name wins.
-        if name == target:
-            lines = lines + ([""] if lines and lines[-1].strip() else []) + block + [""]
-        else:
-            lines = lines + ([""] if lines and lines[-1].strip() else []) + block + [""]
+    elif mine:
+        # A generated action: ears-hypr-actions rewrites its block, so the
+        # change goes at the end, where the later action of a name wins.
+        lines = lines + ([""] if lines and lines[-1].strip() else []) + block + [""]
         what = f"overrode {target}"
+    elif target:
+        return name, "", f"{target} changed in the file meanwhile; say cancel and edit it again"
     else:
-        at = next((i for i, l in enumerate(lines) if l.strip().startswith(GENERATED_START)), None)
-        if at is None:
+        where = next((i for i, l in enumerate(lines) if l.strip().startswith(GENERATED_START)), None)
+        if where is None:
             lines = lines + ([""] if lines and lines[-1].strip() else []) + block + [""]
         else:
-            lines[at:at] = block + [""]
+            lines[where:where] = block + [""]
         what = f"added {name}"
     err = write_checked("\n".join(lines), what)
+    if not err and target and name != target:
+        move_anchors(target, name)
     return name, what, err
 
 
-def delete_action(name):
+def delete_action(name, at):
     text = read_actions()
     lines = text.split("\n")
-    for start, end, n, gen in blocks(text):
-        if n == name and not gen:
-            while end < len(lines) and not lines[end].strip():
-                end += 1
-            del lines[start:end]
-            return write_checked("\n".join(lines), f"deleted {name}")
-    return "it comes from your Hyprland bindings: change the binding instead"
+    bs = blocks(text)
+    if at is None or at >= len(bs) or bs[at][2] != name:
+        return f"{name} changed in the file meanwhile; say cancel and try again"
+    start, end, _, gen = bs[at]
+    if gen:
+        return "it comes from your Hyprland bindings: change the binding instead"
+    while end < len(lines) and not lines[end].strip():
+        end += 1
+    del lines[start:end]
+    err = write_checked("\n".join(lines), f"deleted {name}")
+    if not err and not any(b[2] == name for b in blocks("\n".join(lines))):
+        move_anchors(name, None)
+    return err
+
+
+def undo_target():
+    """The last change the composer made that can still be undone: the file
+    must be exactly as that change left it. (entry, reason it cannot)."""
+    items = history()
+    if not items:
+        return None, "nothing to undo"
+    last = items[-1]
+    if not last.get("backup") or not os.path.exists(last["backup"]):
+        return None, "the copy from before it is gone"
+    if last.get("after") and digest(read_actions()) != last["after"]:
+        return None, f"actions.toml changed since “{last['what']}”: undo would throw that away"
+    return last, None
 
 
 def undo_last():
+    last, why = undo_target()
+    if not last:
+        return None, why
+    before = backup()  # undoing can itself be undone by hand from here
+    shutil.copy2(last["backup"], ACTIONS)
+    write_history(history()[:-1])
+    return last["what"], before
+
+
+def anchors_path():
+    data = os.environ.get("XDG_DATA_HOME") or os.path.join(HOME, ".local/share")
+    return os.environ.get("EARS_COMPOSE_ANCHORS") or os.path.join(data, "ears/command-anchors.json")
+
+
+def move_anchors(old, new):
+    """Voice anchors follow a rename and go with a delete, so a later command
+    of the old name does not inherit them."""
+    path = anchors_path()
     try:
-        with open(os.path.join(KEEP, "history.jsonl")) as f:
-            history = [json.loads(l) for l in f if l.strip()]
+        with open(path) as f:
+            data = json.load(f)
     except (OSError, ValueError):
-        history = []
-    while history:
-        last = history.pop()
-        if last.get("backup") and os.path.exists(last["backup"]):
-            shutil.copy2(last["backup"], ACTIONS)
-            with open(os.path.join(KEEP, "history.jsonl"), "w") as f:
-                f.writelines(json.dumps(h) + "\n" for h in history)
-            return last["what"]
-    return None
+        return
+    anchors = data.get("anchors", [])
+    if not any(a.get("action") == old for a in anchors):
+        return
+    if new:
+        for a in anchors:
+            if a.get("action") == old:
+                a["action"] = new
+    else:
+        data["anchors"] = [a for a in anchors if a.get("action") != old]
+    tmp = path + ".compose.tmp"
+    with open(tmp, "w") as f:
+        json.dump(data, f)
+    os.replace(tmp, path)
 
 
 def find_action(said):
-    """The action meant by spoken words: by name, then by phrase."""
+    """The action meant by spoken words, by name, then by phrase: the copy
+    ears runs (the last of a name)."""
     said = plain(said)
     if not said:
         return None
     best = (0.0, None)
-    for spec in load_specs():
+    for spec in live_specs():
         names = [spec.get("name", "").replace("-", " ")] + [plain(t) for t in spec.get("text", [])]
         for n in names:
             r = difflib.SequenceMatcher(None, said, n).ratio()
             if r > best[0]:
                 best = (r, spec)
     return best[1] if best[0] >= 0.75 else None
+
+
+def phrase_clashes(phrases, own):
+    """Phrases of this command that another action already has: [(phrase, action)]."""
+    out = []
+    for spec in live_specs():
+        if spec.get("name") == own:
+            continue
+        theirs = {plain(t) for t in spec.get("text", [])}
+        out += [(p, spec["name"]) for p in phrases if plain(p) in theirs]
+    return out
 
 
 # ---------------------------------------------------------------- guesses
@@ -557,11 +685,37 @@ Request: {about!r}
 Answer with JSON only, no prose: {{"label": "<short description>", "steps": [...]}}
 Each step is one of: {{"kind": "keys", "value": "ctrl+shift+t"}} (key names: ctrl shift alt super, a-z, 0-9,
 f1-f12, enter tab esc space backspace delete up down left right home end pageup pagedown minus equal),
-{{"kind": "type", "value": "text"}}, {{"kind": "open", "value": "app name"}}, {{"kind": "focus", "value": "window"}},
+{{"kind": "open", "value": "app name"}}, {{"kind": "focus", "value": "window"}},
 {{"kind": "wait", "value": 0.5}}, {{"kind": "run", "value": ["program", "arg"]}}.
-Prefer keys and open over run. Never anything destructive (rm, kill, shutdown, sudo).
+Prefer keys and open over run. No typing text, no shell commands, nothing destructive.
 Some of this desktop's bindings: {binds}"""
-UNSAFE = re.compile(r"\b(rm|sudo|dd|mkfs|shutdown|reboot|poweroff|kill|pkill|killall|chmod|chown|curl|wget)\b")
+# Programs a run step may name without a spoken yes (voice or AI). Anything
+# else asks first when saved or tried; an AI guess offering it is dropped.
+SAFE_PROGRAMS = {"ears-open", "ears-focus", "ears-motion", "ears-window", "ears-tmux", "ears-macro",
+                 "playerctl", "wpctl", "pamixer", "brightnessctl", "notify-send", "xdg-open", "gtk-launch",
+                 "voice-nav", "haios-voice-route"}
+SAFE_PREFIXES = ("omarchy-launch-", "omarchy-toggle-", "omarchy-cmd-screenshot", "omarchy-menu")
+# Hyprland dispatchers that only move focus, windows and workspaces
+SAFE_DISPATCH = {"workspace", "movetoworkspace", "movetoworkspacesilent", "togglefloating", "fullscreen",
+                 "movefocus", "movewindow", "swapwindow", "resizeactive", "moveactive", "pin", "centerwindow",
+                 "togglegroup", "changegroupactive", "focusmonitor", "movecurrentworkspacetomonitor",
+                 "togglespecialworkspace", "cyclenext", "focuswindow", "layoutmsg", "pseudo", "togglesplit",
+                 "killactive", "focusurgentorlast", "fullscreenstate", "setfloating", "settiled"}
+
+
+def allowed_run(argv):
+    if not argv:
+        return False
+    prog = os.path.basename(argv[0])
+    if prog == "hyprctl":
+        if argv[1:2] == ["dispatch"] and len(argv) > 2:
+            if argv[2] == "exec":
+                # an exec of a launcher is fine; anything else is a shell command
+                return len(argv) == 4 and re.fullmatch(r"[\w./~-]+", argv[3] or "") is not None \
+                    and allowed_run([argv[3]])
+            return argv[2] in SAFE_DISPATCH
+        return False
+    return prog in SAFE_PROGRAMS or prog.startswith(SAFE_PREFIXES)
 
 
 def ai_guess(about):
@@ -584,12 +738,12 @@ def ai_guess(about):
         if kind == "keys" and isinstance(value, str) and all(
                 all(k in KEY_NAMES for k in c.split("*")[0].split("+")) for c in value.split()):
             steps.append({"kind": "keys", "value": value})
-        elif kind in ("type", "open", "focus") and isinstance(value, str) and value:
+        elif kind in ("open", "focus") and isinstance(value, str) and value:
             steps.append({"kind": kind, "value": value})
         elif kind == "wait" and isinstance(value, (int, float)):
             steps.append({"kind": "wait", "value": min(float(value), 10.0)})
         elif kind == "run" and isinstance(value, list) and value and all(isinstance(a, str) for a in value) \
-                and not UNSAFE.search(" ".join(value)):
+                and allowed_run(value):
             steps.append({"kind": "run", "value": value})
         else:
             return None
@@ -598,7 +752,7 @@ def ai_guess(about):
     return (0.0, str(data.get("label") or "AI guess")[:80], "AI guess", steps)
 
 
-def cmd_suggest():
+def cmd_suggest(lock=True):
     st = load()
     about = st.get("about") or (st.get("phrases") or [""])[0]
     if not about:
@@ -606,8 +760,13 @@ def cmd_suggest():
     stamp = st.get("asked")
     guesses = local_guesses(about)
     def publish(gs, thinking):
+        if lock:
+            with locked():
+                return write(gs, thinking)
+        return write(gs, thinking)
+    def write(gs, thinking):
         cur = load()
-        if cur.get("asked") != stamp:
+        if cur.get("asked") != stamp or cur.get("state") != "composing":
             return False
         cur["guesses"] = [{"label": g[1], "source": g[2], "steps": g[3], "score": round(g[0], 2)} for g in gs]
         cur["thinking"] = thinking
@@ -634,13 +793,27 @@ def ask_guesses(st, about, ai=False):
     st["thinking"] = True
     save(st)
     if DRY:
-        cmd_suggest()
+        cmd_suggest(lock=False)
         return
     subprocess.Popen([os.path.realpath(__file__), "suggest"], stdin=subprocess.DEVNULL,
                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
 
 
 # ---------------------------------------------------------------- state
+
+class locked:
+    """One writer of compose.json at a time: heard, start, leave and the
+    background guesses (only around their quick reads and writes)."""
+    def __enter__(self):
+        os.makedirs(RUN, exist_ok=True)
+        self.f = open(os.path.join(RUN, "compose.lock"), "w")
+        fcntl.flock(self.f, fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, *exc):
+        fcntl.flock(self.f, fcntl.LOCK_UN)
+        self.f.close()
+
 
 def load():
     try:
@@ -738,28 +911,30 @@ def close_window(after=0.0):
 # ---------------------------------------------------------------- verbs
 
 def cmd_start(verb, said):
-    st = fresh(verb)
-    said = said.strip()
-    if verb == "undo":
-        what = undo_last()
-        st["state"] = "undone" if what else "nothing"
-        st["message"] = f"undid: {what}. Say done." if what else "nothing to undo. Say done."
-        save(st)
-        open_window()
-        return 0
-    if verb in ("edit", "delete"):
-        st["message"] = "which command? say its name" if not said else ""
-        save(st)
-        if said:
-            pick(st, said)
-        open_window()
-        return 0
-    save(st)
-    if said:
-        free_text(st, said)
-    else:
-        st["message"] = "say what it is called, or what it should do"
-        save(st)
+    with locked():
+        st = fresh(verb)
+        said = said.strip()
+        if verb == "undo":
+            last, why = undo_target()
+            if last:
+                st["confirm"] = "undo"
+                st["message"] = f"undo “{last['what']}”? say yes, or cancel"
+            else:
+                st["state"] = "nothing"
+                st["message"] = why + ". Say done."
+            save(st)
+        elif verb in ("edit", "delete"):
+            st["message"] = "which command? say its name" if not said else ""
+            save(st)
+            if said:
+                pick(st, said)
+        else:
+            save(st)
+            if said:
+                free_text(st, said)
+            else:
+                st["message"] = "say what it is called, or what it should do"
+                save(st)
     open_window()
     return 0
 
@@ -771,13 +946,18 @@ def pick(st, said):
         save(st)
         return
     st["target"] = spec["name"]
+    st["block"] = spec["_block"]
+    st["generated"] = spec["_generated"]
     st["name"] = spec["name"]
     st["phrases"] = list(spec.get("text", []))
     st["steps"] = steps_of(spec)
-    st["generated"] = spec.get("_generated", False)
+    st["keep"] = {k: v for k, v in spec.items() if k not in ("name", "keys", "run", "text") and not k.startswith("_")}
     if st["verb"] == "delete":
-        st["message"] = ("comes from your Hyprland bindings; it cannot be deleted here. Say cancel."
-                         if st["generated"] else f"delete {spec['name']}? say yes, or cancel")
+        if st["generated"]:
+            st["message"] = "comes from your Hyprland bindings; it cannot be deleted here. Say cancel."
+        else:
+            st["confirm"] = "delete"
+            st["message"] = f"delete {spec['name']}? say yes, or cancel"
     else:
         st["message"] = "change it, then say save" + (
             " (a Hyprland binding: saved as an override)" if st["generated"] else "")
@@ -803,10 +983,120 @@ def free_text(st, text):
         ask_guesses(st, text)
 
 
+def unchecked_runs(steps, from_ai=False):
+    """The run steps that need a spoken yes before they are saved or tried:
+    any run not on the allow-list."""
+    return [s for s in steps if s["kind"] == "run" and not allowed_run(s["value"])]
+
+
+def take_guess(st, n):
+    g = st["guesses"][n - 1]
+    remember(st)
+    st["steps"] = json.loads(json.dumps(g["steps"]))
+    st["ai"] = g["source"] == "AI guess"
+    st["message"] = f"using {n}: {g['label']}" + (" (AI guess: check it)" if st["ai"] else "") + ". Say save."
+
+
+def try_save(st, confirmed=False):
+    """Save, or say what is missing or needs a yes first. Exit code for heard."""
+    if not st["phrases"]:
+        st["message"] = "what should it be called? say a phrase first"
+        save(st)
+        return 0
+    if not st["steps"]:
+        st["message"] = ("which one? say its number" if st.get("guesses")
+                         else "it does nothing yet: say a step, or guess")
+        save(st)
+        return 0
+    if not confirmed:
+        risky = unchecked_runs(st["steps"])
+        clashes = phrase_clashes(st["phrases"], st.get("target"))
+        if risky or clashes:
+            parts = []
+            if risky:
+                parts.append("it runs " + "; ".join(" ".join(s["value"]) for s in risky))
+            if clashes:
+                parts.append("; ".join(f"“{p}” already fires {a}" for p, a in clashes))
+            st["confirm"] = "save"
+            st["message"] = ", and ".join(parts) + ". Save anyway? say yes, or change it"
+            save(st)
+            return 0
+    name, what, err = save_action(st)
+    if err:
+        st["message"] = "not saved: " + err
+        save(st)
+        return 0
+    st["name"] = name
+    st["state"] = "saved"
+    st["message"] = what + ". Say it in command mode."
+    save(st)
+    close_window(after=2.5)
+    return 10
+
+
+def try_steps(st, confirmed=False):
+    if not st["steps"]:
+        st["message"] = "no steps to try yet"
+    elif not confirmed and unchecked_runs(st["steps"]):
+        st["confirm"] = "try"
+        st["message"] = "trying runs " + "; ".join(" ".join(s["value"]) for s in unchecked_runs(st["steps"])) \
+            + ". Say yes to run it now"
+    else:
+        run_steps(st["steps"])
+        st["message"] = "tried it"
+    save(st)
+    return 0
+
+
+def confirmed(st, p):
+    """A pending yes/no question. Returns an exit code, or None when the
+    words were something else (the question is dropped)."""
+    what = st.pop("confirm", None)
+    if not what:
+        return None
+    if p not in YES and p not in DELETE_YES:
+        st["message"] = "not done"
+        save(st)
+        return None
+    if what == "save":
+        return try_save(st, confirmed=True)
+    if what == "try":
+        return try_steps(st, confirmed=True)
+    if what == "delete":
+        err = delete_action(st["target"], st.get("block"))
+        if err:
+            st["message"] = err
+            save(st)
+            return 0
+        st["state"] = "deleted"
+        st["message"] = f"deleted {st['target']}. Undo command change brings it back."
+        save(st)
+        close_window(after=1.5)
+        return 10
+    if what == "undo":
+        undone, why = undo_last()
+        st["state"] = "undone" if undone else "nothing"
+        st["message"] = f"undid: {undone}." if undone else why
+        save(st)
+        close_window(after=1.5)
+        return 10
+    return None
+
+
 def cmd_heard(text):
+    with locked():
+        return heard(text)
+
+
+def heard(text):
     st = load()
-    if not st or st.get("state") not in ("composing", "undone", "nothing"):
-        st = fresh("new")
+    if not st or st.get("state") != "composing":
+        # No form open (it ended, or `start` failed): give the words back.
+        if st.get("state") in ("nothing",):
+            st["state"] = "closed"
+            save(st)
+            close_window(after=0.3)
+        return 11
     st["heard"] = text
     p = plain(text)
     verb = st.get("verb", "new")
@@ -814,58 +1104,27 @@ def cmd_heard(text):
     if p in CANCEL:
         st["state"] = "cancelled"
         st["message"] = "nothing written"
+        st.pop("confirm", None)
         save(st)
         close_window(after=1.2)
         return 11
-    if st.get("state") in ("undone", "nothing"):
-        st["state"] = "closed"
+    code = confirmed(st, p)
+    if code is not None:
+        return code
+    if verb == "undo":
+        st["message"] = "say yes to undo, or cancel"
         save(st)
-        close_window(after=0.5)
-        return 10
+        return 0
     if verb in ("edit", "delete") and not st.get("target"):
         pick(st, text)
         return 0
     if verb == "delete":
-        if p in DELETE_YES and not st.get("generated"):
-            err = delete_action(st["target"])
-            if err:
-                st["message"] = err
-                save(st)
-                return 0
-            st["state"] = "deleted"
-            st["message"] = f"deleted {st['target']}"
-            save(st)
-            close_window(after=1.5)
-            return 10
-        st["message"] = "say yes to delete it, or cancel"
+        st["message"] = "say yes to delete it, or cancel" if not st.get("generated") else "say cancel"
         save(st)
         return 0
 
     if p in END:
-        if not st["phrases"]:
-            st["message"] = "what should it be called? say a phrase first"
-            save(st)
-            return 0
-        if not st["steps"]:
-            if st.get("guesses"):
-                remember(st)
-                st["steps"] = st["guesses"][0]["steps"]
-                st["ai"] = st["guesses"][0]["source"] == "AI guess"
-            else:
-                st["message"] = "it does nothing yet: say a step, or a number"
-                save(st)
-                return 0
-        name, what, err = save_action(st)
-        if err:
-            st["message"] = "not saved: " + err
-            save(st)
-            return 0
-        st["name"] = name
-        st["state"] = "saved"
-        st["message"] = what + ". Say it in command mode."
-        save(st)
-        close_window(after=2.5)
-        return 10
+        return try_save(st)
     if p in UNDO:
         if st.get("history"):
             st.update(st["history"].pop())
@@ -881,28 +1140,28 @@ def cmd_heard(text):
         save(st)
         return 0
     if p in SUGGEST:
-        about = " ".join(st["phrases"][:1]) or st.get("about", "")
-        ask_guesses(st, st.get("about") or about, ai=True)
+        ask_guesses(st, st.get("about") or " ".join(st["phrases"][:1]), ai=True)
         return 0
     if p in TRY:
-        if st["steps"]:
-            run_steps(st["steps"])
-            st["message"] = "tried it"
-        else:
-            st["message"] = "no steps to try yet"
-        save(st)
-        return 0
+        return try_steps(st)
     n = number(p)
-    if n is not None or (p in YES and st.get("guesses")):
-        n = n or 1
+    if n is not None:
         if 1 <= n <= len(st.get("guesses") or []):
-            remember(st)
-            g = st["guesses"][n - 1]
-            st["steps"] = g["steps"]
-            st["ai"] = g["source"] == "AI guess"
-            st["message"] = f"using {n}: {g['label']}" + (" (AI guess)" if st["ai"] else "") + ". Say save."
+            take_guess(st, n)
         else:
             st["message"] = f"there is no {n}"
+        save(st)
+        return 0
+    if p in YES:
+        gs = st.get("guesses") or []
+        if gs and gs[0]["source"] != "AI guess":
+            take_guess(st, 1)
+        elif gs:
+            st["message"] = "the first is an AI guess: say its number to use it"
+        elif st.get("thinking"):
+            st["message"] = "still thinking... say a number once the guesses are up"
+        else:
+            st["message"] = "nothing to say yes to"
         save(st)
         return 0
 
@@ -912,7 +1171,7 @@ def cmd_heard(text):
         st["name"] = slug(m.group(1))
         if not st["phrases"]:
             st["phrases"] = [m.group(1)]
-        st["message"] = f"named {st['name']}"
+        st["message"] = f"named {st['name']}" + (" (a built-in has that name: saved as -mine)" if reserved(st["name"]) else "")
         save(st)
         return 0
     m = re.match(r"^(?:remove|drop|delete|forget) (?:the )?phrase\s+(.+)$", p)
@@ -922,19 +1181,6 @@ def cmd_heard(text):
         st["phrases"] = [x for x in st["phrases"] if plain(x) != gone] or st["phrases"]
         st["message"] = f"dropped “{gone}”"
         save(st)
-        return 0
-    m = re.match(r"^(?:also when i say|when i say|also say|add phrase|add the phrase|phrase|also|or)\s+(.+)$", p)
-    if m:
-        remember(st)
-        phrase = m.group(1)
-        if phrase not in st["phrases"]:
-            st["phrases"].append(phrase)
-        if not st["name"]:
-            st["name"] = slug(phrase)
-        st["message"] = f"also “{phrase}”"
-        save(st)
-        if len(st["phrases"]) == 1 and not st["steps"]:
-            ask_guesses(st, phrase)
         return 0
     m = re.match(r"^(?:remove|drop|delete) (?:the )?(?:last )?step(?:\s+(\w+))?$", p)
     if m:
@@ -951,24 +1197,54 @@ def cmd_heard(text):
         st["message"] = "no steps"
         save(st)
         return 0
-    # several steps in one breath: "press control t then type hello"
-    parts = [x for x in re.split(r"\s*(?:,|\band then\b|\bthen\b|\bafter that\b)\s*", text, flags=re.I) if plain(x)]
-    steps = [parse_step(x) for x in parts]
-    if steps and all(steps) and st["phrases"]:
+    # Steps before phrases: "also press enter" is a step, "also zoom it" a phrase.
+    steps = parse_steps(text)
+    if steps:
         remember(st)
         st["steps"].extend(steps)
-        st["message"] = "added " + "; ".join(step_label(s) for s in steps)
+        if st["phrases"]:
+            st["message"] = "added " + "; ".join(step_label(s) for s in steps)
+        else:
+            st["message"] = "and what should it be called? say the words that fire it"
         save(st)
         return 0
-    if steps and all(steps) and not st["phrases"]:
-        # "new command" then straight to what it does: the name comes next
+    m = re.match(r"^(?:also when i say|when i say|also say|add phrase|add the phrase|phrase|also|or)\s+(.+)$", p)
+    if m:
         remember(st)
-        st["steps"] = steps
-        st["message"] = "and what should it be called? say the words that fire it"
+        phrase = m.group(1)
+        if phrase not in st["phrases"]:
+            st["phrases"].append(phrase)
+        if not st["name"]:
+            st["name"] = slug(phrase)
+        st["message"] = f"also “{phrase}”"
         save(st)
+        if len(st["phrases"]) == 1 and not st["steps"]:
+            ask_guesses(st, phrase)
         return 0
     free_text(st, text)
     return 0
+
+
+def parse_steps(text):
+    """Steps in one breath: "press control t, then type hello". A `type`
+    step takes everything after it, "then" included."""
+    out = []
+    rest = text.strip()
+    while rest:
+        m = re.match(r"^\W*(?:(?:and then|then|and|first|next|after that|also)\s+)*(?:type|write|insert)\s+(.+?)[.!]?\s*$",
+                     rest, re.I | re.S)
+        if m:
+            out.append({"kind": "type", "value": m.group(1).strip()})
+            break
+        parts = re.split(r"\s*(?:,|\band then\b|\bthen\b|\bafter that\b)\s*", rest, maxsplit=1, flags=re.I)
+        head = parts[0]
+        if plain(head):
+            step = parse_step(head)
+            if not step:
+                return []
+            out.append(step)
+        rest = parts[1] if len(parts) > 1 else ""
+    return out
 
 
 def number(p):
@@ -992,11 +1268,12 @@ def run_steps(steps):
 
 
 def cmd_leave():
-    st = load()
-    if st.get("state") == "composing":
-        st["state"] = "left"
-        st["message"] = "left without saving"
-        save(st)
+    with locked():
+        st = load()
+        if st.get("state") == "composing":
+            st["state"] = "left"
+            st["message"] = "left without saving"
+            save(st)
     close_window(after=0.8)
     return 0
 
