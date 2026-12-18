@@ -194,7 +194,7 @@ All events are also broadcast over IPC and WebSocket.
 
 ## 4. Transcription server
 
-- **Endpoint selection:** `language_servers[lang]` else `server`/`model`
+- **Endpoint selection:** `language_servers[lang]` else `server`/`model`; `lang` is the one chosen at runtime (`src/language.rs`), else the keyboard layout's, else `language`
   (`src/config.rs:551-566`). A path ending in `/v1` warns but is not rewritten.
 - **Health check:** `GET /health`, then `GET /v1/models`; bearer if set; 2 s
   connect, 30 s total, no retry (`src/whisper.rs:206-256`). Run at toggle
@@ -288,7 +288,7 @@ A typing failure suspends injection until listening restarts.
 | `save_to_clipboard` | false | — |
 | `bash_mode`, `guided_grammar` | false, built-in | — |
 | `cue_volume` | 100 | — |
-| `language_servers.<lang>.{server,model}` | empty | — |
+| `language_servers.<lang>.{server,model,raw_text,names}` | empty | — |
 | `vad.{speech_threshold,min_speech_duration_ms,max_silence_duration_ms,pre_speech_buffer_ms}` | 0.5, 300, 1200, 500 | — |
 | `vad.{duck_enabled,duck_percent}` | false, 50 | — |
 

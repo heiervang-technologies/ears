@@ -44,6 +44,22 @@ off (`auto_correction`, `filter_silence_artifacts`, and `lowercase`,
 `remove_punctuation`, `strict_alphabet` under `[text_filters]`). They are built
 for words and would mangle IPA.
 
+## Switching to IPA by voice
+
+Rather than a separate profile, add it as a language of the main config and
+switch to it hands-free ("set language IPA", "config ipa" in command mode,
+`ears language ipa`; "set language english" goes back):
+
+```toml
+[language_servers.ipa]
+server = "http://localhost:30193/"
+raw_text = true
+```
+
+`raw_text` skips every word fix for its output, and VAD keeps hearing mode
+words and commands on the default server meanwhile. See "Language switching
+and IPA" in the main README.
+
 ## Caveats
 
 - The `ns` checkpoints are CC BY-NC-SA 4.0 (non-commercial). The

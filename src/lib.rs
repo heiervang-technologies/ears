@@ -20,6 +20,7 @@ pub mod vision;
 
 // Iteration 1: Configuration
 pub mod config;
+pub mod language;
 
 // Iteration 2: State management and process control
 pub mod feed;

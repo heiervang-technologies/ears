@@ -3193,3 +3193,177 @@ fn test_a_correction_reaches_back_as_far_as_it_says() {
         " this is a long sentence"
     );
 }
+
+/// An engine whose default (word) server and raw IPA server are mocks, with
+/// the language chosen in a state file under the returned dir.
+async fn ipa_engine(
+    words: &str,
+    phones: &str,
+    chosen: &str,
+) -> (
+    StreamingEngine,
+    mpsc::UnboundedReceiver<StreamingEvent>,
+    (wiremock::MockServer, wiremock::MockServer),
+    tempfile::TempDir,
+) {
+    use wiremock::{matchers::path, Mock, MockServer};
+    let word_server = MockServer::start().await;
+    Mock::given(path("/v1/audio/transcriptions"))
+        .respond_with(transcription(words))
+        .mount(&word_server)
+        .await;
+    let ipa_server = MockServer::start().await;
+    Mock::given(path("/v1/audio/transcriptions"))
+        .respond_with(transcription(phones))
+        .mount(&ipa_server)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = crate::config::Config::new().unwrap();
+    config.whisper_server = url::Url::parse(&word_server.uri()).unwrap();
+    config.language_servers.insert(
+        "ipa".into(),
+        crate::config::LanguageServer {
+            server: url::Url::parse(&ipa_server.uri()).unwrap(),
+            model: None,
+            raw_text: true,
+            names: Vec::new(),
+        },
+    );
+    let state = dir.path().join("language");
+    std::fs::write(&state, chosen).unwrap();
+    let (mut engine, rx) = seq_engine_at(&word_server.uri(), dir.path().to_path_buf());
+    // Never drive the real keyboard from a test.
+    engine.typing_mode = TypingMode::None;
+    engine.set_commands(crate::commands::VoiceCommands {
+        enabled: true,
+        enter: vec!["over".into()],
+        ..Default::default()
+    });
+    engine.set_language_router(
+        crate::language::Router::new(&config, Some("en".into())),
+        Some(state),
+        false,
+    );
+    (engine, rx, (word_server, ipa_server), dir)
+}
+
+#[tokio::test]
+async fn test_ipa_dictation_types_the_raw_text_not_the_words() {
+    let (mut engine, mut rx, _servers, _dir) =
+        ipa_engine("Mister quill.", "m ɪ s t ə˞ k w ɪ l", "ipa").await;
+    assert!(engine.raw_client.is_some());
+    let events = run_one(&mut engine, &mut rx).await;
+    assert_eq!(engine.accumulated_text.trim(), "m ɪ s t ə˞ k w ɪ l");
+    assert!(
+        events
+            .iter()
+            .any(|e| e.contains("SegmentCompleted") && e.contains("m ɪ s t ə˞ k w ɪ l")),
+        "{events:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_ipa_dictation_command_words_win_over_the_raw_text() {
+    let (mut engine, mut rx, _servers, _dir) = ipa_engine("Over.", "oʊ v ə˞", "ipa").await;
+    let events = run_one(&mut engine, &mut rx).await;
+    assert!(engine.accumulated_text.is_empty(), "a command is not typed");
+    assert!(
+        events.contains(&"VoiceCommand { name: \"enter\", text: \"Over.\" }".into()),
+        "{events:?}"
+    );
+    assert!(
+        !events.iter().any(|e| e.starts_with("SegmentCompleted")),
+        "{events:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_set_language_heard_on_the_word_server_while_in_ipa() {
+    let (mut engine, mut rx, _servers, dir) =
+        ipa_engine("Set language English.", "s ɛ t l æ ŋ ɡ w ɪ dʒ", "ipa").await;
+    let events = run_one(&mut engine, &mut rx).await;
+    assert!(engine.accumulated_text.is_empty(), "never typed");
+    assert!(engine.raw_client.is_none(), "back to words");
+    assert_eq!(engine.language.as_deref(), Some("en"));
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("language")).unwrap(),
+        "en\n",
+        "persisted for other processes and restarts"
+    );
+    assert!(
+        events.contains(
+            &"VoiceCommand { name: \"language:en\", text: \"Set language English.\" }".into()
+        ),
+        "{events:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_set_language_in_dictation_selects_ipa_and_is_not_typed() {
+    let (mut engine, mut rx, _servers, dir) =
+        ipa_engine("Set language, I.P.A.", "s ɛ t", "auto").await;
+    assert!(engine.raw_client.is_none(), "auto: the keyboard's language");
+    let events = run_one(&mut engine, &mut rx).await;
+    assert!(engine.accumulated_text.is_empty());
+    assert!(engine.raw_client.is_some());
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("language")).unwrap(),
+        "ipa\n"
+    );
+    assert!(
+        !events.iter().any(|e| e.starts_with("SegmentCompleted")),
+        "{events:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_unknown_language_is_discarded_not_typed() {
+    let (mut engine, mut rx, _servers, dir) = ipa_engine("Set language Klingon.", "", "auto").await;
+    let events = run_one(&mut engine, &mut rx).await;
+    assert!(engine.accumulated_text.is_empty());
+    assert!(
+        events.iter().any(|e| e.contains("unknown language")),
+        "{events:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("language")).unwrap(),
+        "auto"
+    );
+}
+
+#[tokio::test]
+async fn test_language_chosen_elsewhere_applies_at_the_next_utterance() {
+    let (mut engine, mut rx, _servers, dir) =
+        ipa_engine("Mister quill.", "m ɪ s t ə˞", "auto").await;
+    // `ears language ipa` from another process.
+    crate::language::save_to(&dir.path().join("language"), Some("ipa")).unwrap();
+    run_one(&mut engine, &mut rx).await;
+    assert_eq!(engine.accumulated_text.trim(), "m ɪ s t ə˞");
+}
+
+#[test]
+fn test_command_mode_language_phrases() {
+    let mut config = crate::config::Config::new().unwrap();
+    config.language_servers.insert(
+        "ipa".into(),
+        crate::config::LanguageServer {
+            server: url::Url::parse("http://localhost:30193/").unwrap(),
+            model: None,
+            raw_text: true,
+            names: Vec::new(),
+        },
+    );
+    let (mut engine, _rx) = seq_engine();
+    engine.set_language_router(crate::language::Router::new(&config, None), None, false);
+    use crate::language::Request;
+    let set = |c: &str| Some(Request::Set(Some(c.to_string())));
+    assert_eq!(engine.language_request("Config IPA.", true), set("ipa"));
+    assert_eq!(engine.language_request("English", true), set("en"));
+    assert_eq!(
+        engine.language_request("set language ipa", true),
+        set("ipa")
+    );
+    // In dictation a bare name or "config" is text.
+    assert_eq!(engine.language_request("English", false), None);
+    assert_eq!(engine.language_request("config ipa", false), None);
+}

@@ -373,6 +373,33 @@ pub struct StreamingEngine {
     /// Focus lent to the window under the pointer for the utterance in
     /// progress; dropping it gives focus back.
     focus_borrow: Option<crate::focus_target::FocusBorrow>,
+    /// Runtime language selection ([`crate::language`]); None: the
+    /// language and server are fixed (tests, ws-listen).
+    languages: Option<Languages>,
+    /// While a raw (non-word) language is chosen: its decoder, whose text
+    /// is typed in dictation in place of the words `whisper_client` hears.
+    raw_client: Option<Arc<WhisperClient>>,
+}
+
+/// The engine's runtime language selection.
+struct Languages {
+    router: crate::language::Router,
+    /// Where the choice is persisted (`ears language`, other processes).
+    state: Option<PathBuf>,
+    /// The choice applied now (`None`: auto); `None` before the first.
+    applied: Option<crate::language::Choice>,
+    /// Live decoding is continuous: the preview follows the route.
+    continuous: bool,
+}
+
+/// A task aborted when dropped: an utterance that turns out to be a
+/// command does not keep its raw decode running.
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 impl StreamingEngine {
@@ -461,7 +488,121 @@ impl StreamingEngine {
             cs_journal: None,
             focus: None,
             focus_borrow: None,
+            languages: None,
+            raw_client: None,
         })
+    }
+
+    /// Choose the dictation language at runtime: by voice ("set language
+    /// ipa"), and by `ears language` through the file at `state`, read as
+    /// each utterance begins. Applies the persisted choice now.
+    pub fn set_language_router(
+        &mut self,
+        router: crate::language::Router,
+        state: Option<PathBuf>,
+        continuous: bool,
+    ) {
+        self.languages = Some(Languages {
+            router,
+            state,
+            applied: None,
+            continuous,
+        });
+        self.refresh_language();
+    }
+
+    /// Pick up a choice made elsewhere (`ears language`, another process).
+    fn refresh_language(&mut self) {
+        let Some(languages) = &self.languages else {
+            return;
+        };
+        let chosen = languages
+            .state
+            .as_deref()
+            .and_then(crate::language::load_from);
+        if languages.applied.as_ref() != Some(&chosen) {
+            self.apply_language(chosen);
+        }
+    }
+
+    /// Route dictation for `chosen` (`None`: auto): the word decoder, the
+    /// raw one if the language is raw, and the live preview.
+    fn apply_language(&mut self, chosen: crate::language::Choice) {
+        let Some(languages) = self.languages.as_mut() else {
+            return;
+        };
+        let route = languages.router.route(chosen.as_deref());
+        info!(
+            "Language: {} ({:?})",
+            crate::language::label(chosen.as_deref()),
+            route
+        );
+        languages.applied = Some(chosen);
+        let continuous = languages.continuous;
+        self.whisper_client = route.words;
+        self.raw_client = route.raw;
+        self.language = route.word_language;
+        if self.raw_client.is_some() {
+            // The chosen language wins over a shell prompt's grammar: the
+            // raw server has none, and its text is typed as it comes.
+            self.use_grammar(None);
+        }
+        if continuous {
+            let changed = match (&self.continuous, &route.continuous) {
+                (Some(a), Some(b)) => a.server_url != b.server_url || a.language != b.language,
+                (a, b) => a.is_some() != b.is_some(),
+            };
+            if changed {
+                self.set_continuous(route.continuous);
+            }
+        }
+    }
+
+    /// The language choice heard in `heard`: persisted, applied, and
+    /// confirmed like other commands (cue, subtitle, event, log).
+    fn select_language(&mut self, request: crate::language::Request, heard: &str) {
+        use crate::language::Request;
+        let chosen = match request {
+            Request::Set(chosen) => chosen,
+            Request::Unknown(name) => {
+                warn!("Set language: no language called {:?}", name);
+                crate::desktop::AudioFeedback::beep_error().ok();
+                self.discard_showing(heard, &format!("unknown language {name:?}"));
+                return;
+            }
+        };
+        let label = crate::language::label(chosen.as_deref()).to_string();
+        info!("Set language {} ({:?})", label, heard);
+        if let Some(path) = self.languages.as_ref().and_then(|l| l.state.as_deref()) {
+            if let Err(e) = crate::language::save_to(path, chosen.as_deref()) {
+                warn!("Failed to persist the language: {}", e);
+            }
+        }
+        self.apply_language(chosen);
+        crate::desktop::AudioFeedback::beep_done().ok();
+        self.send_event(StreamingEvent::VoiceCommand {
+            name: format!("language:{label}"),
+            text: heard.to_string(),
+        });
+    }
+
+    /// Whether `heard` asks for a language: in dictation only "set
+    /// language ...", in command mode also "config X" and a bare name.
+    fn language_request(&self, heard: &str, command: bool) -> Option<crate::language::Request> {
+        let router = &self.languages.as_ref()?.router;
+        if command {
+            crate::language::command_request(heard, router.names(), router.codes())
+        } else {
+            crate::language::dictation_request(heard, router.names(), router.codes())
+        }
+    }
+
+    /// The raw decoder, when this utterance is dictation in a raw language.
+    fn raw_dictation(&mut self) -> Option<Arc<WhisperClient>> {
+        let dictation = matches!(self.mode, crate::vad_mode::Mode::Dictation)
+            && self.guided_grammar.is_none()
+            && !self.deciding();
+        self.raw_client.clone().filter(|_| dictation)
     }
 
     pub fn set_health(&mut self, health: crate::health::PipelineHealth) {
@@ -934,7 +1075,9 @@ impl StreamingEngine {
 
         // Fire SpeechProbable on first speech frames (before min duration met)
         if is_probable && !self.was_probably_speaking {
-            // An utterance begins: pick its grammar before any partial.
+            // An utterance begins: pick its language and grammar before
+            // any partial.
+            self.refresh_language();
             self.aim_grammar();
             if self.say_echo.enabled {
                 self.say_playing = self.say_echo.playing();
@@ -1099,6 +1242,21 @@ impl StreamingEngine {
             None
         };
 
+        // A raw language (IPA): the raw server hears the utterance at the
+        // same time as the word server below. The words decide modes and
+        // commands; when they are none, the raw text is typed.
+        let raw_decode = match self.raw_dictation() {
+            Some(client) => {
+                let file = save_temp_wav(self, &segment.samples)?;
+                Some(AbortOnDrop(tokio::spawn(async move {
+                    let text = client.transcribe(&file).await;
+                    drop(file);
+                    text
+                })))
+            }
+            None => None,
+        };
+
         // Transcribe with Whisper. In bash mode a guided grammar routes the
         // request to the constrained chat-completions path.
         let transcribe_start = Instant::now();
@@ -1117,7 +1275,8 @@ impl StreamingEngine {
         let mut final_by = "http";
         let mut early_heard: Option<Option<bool>> = None;
         let live_final = match streamed_id {
-            Some(id) if !self.final_correction && !verify => {
+            // The live stream decodes the raw language, not the words.
+            Some(id) if !self.final_correction && !verify && raw_decode.is_none() => {
                 match self.final_from_partial(id, speech_end_ms, waited) {
                     Some((text, how)) => {
                         info!(
@@ -1302,7 +1461,12 @@ impl StreamingEngine {
 
         // Checked before the filters, which strip what tells languages apart.
         // Only with commands on: the wake phrases are the way back.
-        if self.commands.enabled && !self.mode.is_standby() && self.guided_grammar.is_none() {
+        // Not while dictating a raw language: IPA is for any language.
+        if self.commands.enabled
+            && !self.mode.is_standby()
+            && self.guided_grammar.is_none()
+            && raw_decode.is_none()
+        {
             let heard = &transcript;
             if let Some(language) = self
                 .commands
@@ -1416,6 +1580,17 @@ impl StreamingEngine {
             return Ok(());
         }
 
+        // "Set language ...": the language changes, nothing is typed.
+        if !self.mode.is_standby() && !self.mode.is_dev() && !self.mode.is_vision() {
+            if let Some(request) = self.language_request(&transcript, false) {
+                let decided = Instant::now();
+                self.subtitle_command(&transcript);
+                self.select_language(request, &transcript);
+                self.dictation_command_timed("language", &transcript, asr_done, decided);
+                return Ok(());
+            }
+        }
+
         // A run command with `resume = true` is a wake phrase that also acts,
         // so it comes before the wake phrases: config can't remove a built-in
         // one ("ears on"), but can give it an action this way.
@@ -1475,6 +1650,9 @@ impl StreamingEngine {
         let transcript = match self.commands.parse(&transcript) {
             _ if guided_command => transcript,
             Some(crate::commands::Command::Literal(rest)) => rest,
+            // A raw language types the whole utterance: its text cannot be
+            // cut where the words' tail command begins.
+            None if raw_decode.is_some() => transcript,
             None => match self.commands.parse_tail(&transcript) {
                 Some((body, crate::commands::Command::Literal(_))) => body,
                 Some((body, command)) => {
@@ -1520,6 +1698,15 @@ impl StreamingEngine {
                 }
             }
         }
+        // The words were no command: type the raw language's text instead,
+        // as its server wrote it (no word filters).
+        let transcript = match raw_decode {
+            Some(task) => match self.raw_text(task, &transcript).await {
+                Some(text) => text,
+                None => return Ok(()),
+            },
+            None => transcript,
+        };
         let accumulated_before = self.accumulated_text.len();
         let accumulated_chars_before = self.accumulated_text.chars().count();
         let newly_committed = self.commit_transcript(&transcript);
@@ -1637,6 +1824,51 @@ impl StreamingEngine {
         );
 
         Ok(())
+    }
+
+    /// The raw decode's text for an utterance whose words (`heard`) were
+    /// not a command; None (and the utterance discarded) when it failed or
+    /// heard nothing.
+    async fn raw_text(
+        &mut self,
+        mut task: AbortOnDrop<Result<String, crate::whisper::WhisperError>>,
+        heard: &str,
+    ) -> Option<String> {
+        let started = Instant::now();
+        let result = (&mut task.0).await;
+        match result {
+            Ok(Ok(text)) if !text.trim().is_empty() => {
+                let text = text.trim().to_string();
+                info!(
+                    "Raw text (waited {} ms): {:?} for {:?}",
+                    started.elapsed().as_millis(),
+                    text,
+                    heard
+                );
+                Some(text)
+            }
+            Ok(Ok(_)) | Ok(Err(crate::whisper::WhisperError::EmptyTranscription)) => {
+                self.ghost_clear();
+                self.discard_showing(heard, "the raw server heard nothing");
+                None
+            }
+            Ok(Err(e)) => {
+                warn!("Raw transcription error: {}", e);
+                self.send_event(StreamingEvent::Error(format!(
+                    "Raw transcription error: {}",
+                    e
+                )));
+                self.ghost_clear();
+                self.discard_showing(heard, "raw transcription failed");
+                None
+            }
+            Err(e) => {
+                warn!("Raw transcription task failed: {}", e);
+                self.ghost_clear();
+                self.discard_showing(heard, "raw transcription failed");
+                None
+            }
+        }
     }
 
     /// Execute a spoken command in place of typing the utterance.
@@ -2546,7 +2778,11 @@ impl StreamingEngine {
     /// Update text filters and language
     pub fn set_text_filters(&mut self, filters: TextFilters, language: Option<String>) {
         self.text_filters = filters;
-        self.language = language;
+        // With runtime selection the route says which language the words
+        // are in ([`Self::apply_language`]).
+        if self.languages.is_none() {
+            self.language = language;
+        }
     }
 
     /// Keep every transcribed utterance as a WAV in `dir` and report its path
@@ -2579,6 +2815,11 @@ impl StreamingEngine {
     /// shell prompt is bash, unless ears is standing by (the wake phrase
     /// must stay hearable) or typing is off (nothing reaches the prompt).
     fn aim_grammar(&mut self) {
+        if self.raw_client.is_some() {
+            // A raw language is typed as its server writes it.
+            self.use_grammar(None);
+            return;
+        }
         if self.configured_grammar.is_some() {
             return;
         }
@@ -3242,7 +3483,7 @@ impl StreamingEngine {
         // anchors load the server is busy with them and nothing is routed
         // by embedding: the words alone.
         let started = Instant::now();
-        let embedding = ready.then(|| {
+        let mut embedding = ready.then(|| {
             tokio::spawn(async move {
                 let u = embedder.audio(&bytes).await;
                 (u, Instant::now())
@@ -3271,6 +3512,18 @@ impl StreamingEngine {
                 String::new()
             }
         };
+        // "config ipa", "set language english", "IPA": the language, not
+        // an action.
+        if let Some(request) = self.language_request(&words, true) {
+            if let Some(task) = embedding.take() {
+                task.abort();
+            }
+            self.subtitle_fired(&words, "language");
+            self.select_language(request, &words);
+            timing.action_ms = Some(clock.ms(Instant::now()));
+            info!("Command timing: {} (language)", timing);
+            return;
+        }
         // An action's exact words fire it now: the embedding could only
         // agree, or lose to them (see `combine`). It still comes in for the
         // record and to teach the voice, after the action.

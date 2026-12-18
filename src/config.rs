@@ -142,6 +142,17 @@ pub struct LanguageServer {
     pub server: Url,
     /// Model name to send with requests (optional)
     pub model: Option<String>,
+    /// The server's output is not words (e.g. IPA phones from zipa-stream):
+    /// it is typed as it comes, past every word fix (`auto_correction`,
+    /// `filter_silence_artifacts`, `text_filters`, command rewriting), and
+    /// in VAD the default server still hears each utterance for the mode
+    /// words and commands ([`crate::language`]). Default: false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub raw_text: bool,
+    /// More spoken names for this language, for "set language <name>"
+    /// (the built-in ones are in [`crate::language`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub names: Vec<String>,
 }
 
 /// VAD (Voice Activity Detection) configuration
@@ -956,13 +967,44 @@ impl Config {
                     lang,
                     ls.server
                 );
-                return (
-                    ls.server.clone(),
-                    ls.model.clone().or_else(|| self.model.clone()),
-                );
+                // A raw server is another kind of model: the default
+                // (word ASR) model name means nothing to it.
+                let model = if ls.raw_text {
+                    ls.model.clone()
+                } else {
+                    ls.model.clone().or_else(|| self.model.clone())
+                };
+                return (ls.server.clone(), model);
             }
         }
         (self.whisper_server.clone(), self.model.clone())
+    }
+
+    /// Whether `language` routes to a server whose output is not words
+    /// (`raw_text`).
+    pub fn is_raw_language(&self, language: Option<&str>) -> bool {
+        language
+            .and_then(|l| self.language_servers.get(l))
+            .is_some_and(|ls| ls.raw_text)
+    }
+
+    /// The transcription client for `language`: its server
+    /// ([`Self::resolve_server`]) with the language hint, prompt and
+    /// silence filter. A raw server gets none of those, which are for words.
+    pub fn whisper_client(&self, language: Option<&str>) -> crate::whisper::WhisperClient {
+        let (server, model) = self.resolve_server(language);
+        let client = crate::whisper::WhisperClient::new(server.to_string())
+            .with_api_key(self.api_key.clone())
+            .with_model(model)
+            .with_speech_check_overlap_ms(self.speech_check_overlap_ms);
+        if self.is_raw_language(language) {
+            client.with_silence_filter(false)
+        } else {
+            client
+                .with_language(language.map(str::to_string))
+                .with_silence_filter(self.filter_silence_artifacts)
+                .with_prompt(self.prompt.clone())
+        }
     }
 
     /// Returns true if the configured server URL path ends in a `/v1` segment.
@@ -1354,6 +1396,8 @@ another_unknown = 42
             LanguageServer {
                 server: no_url.clone(),
                 model: Some("nb-asr-model".to_string()),
+                raw_text: false,
+                names: Vec::new(),
             },
         );
 
@@ -1426,11 +1470,39 @@ another_unknown = 42
             LanguageServer {
                 server: Url::parse("http://localhost:9999/").unwrap(),
                 model: None, // No model override
+                raw_text: false,
+                names: Vec::new(),
             },
         );
 
         let (_server, model) = config.resolve_server(Some("no"));
         // Should inherit the default model when language server has no model
         assert_eq!(model, Some("default-model".to_string()));
+    }
+
+    #[test]
+    fn test_raw_language_server_parses_and_keeps_its_own_model() {
+        let config: Config = toml::from_str(
+            r#"
+            model = "Qwen/Qwen3-ASR-1.7B"
+            [language_servers.ipa]
+            server = "http://localhost:30193/"
+            raw_text = true
+            names = ["phonemes"]
+            "#,
+        )
+        .unwrap();
+        let ipa = &config.language_servers["ipa"];
+        assert!(ipa.raw_text);
+        assert_eq!(ipa.names, vec!["phonemes".to_string()]);
+        assert!(config.is_raw_language(Some("ipa")));
+        assert!(!config.is_raw_language(Some("en")));
+        assert!(!config.is_raw_language(None));
+        let (server, model) = config.resolve_server(Some("ipa"));
+        assert_eq!(server.as_str(), "http://localhost:30193/");
+        assert_eq!(
+            model, None,
+            "the word model name is not sent to a raw server"
+        );
     }
 }

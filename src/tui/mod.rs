@@ -18,7 +18,6 @@ use crossterm::{
 };
 use ratatui::{backend::CrosstermBackend, Terminal};
 use std::io;
-use std::sync::Arc;
 use tokio::sync::{mpsc, watch};
 
 use crate::config::Config;
@@ -28,7 +27,6 @@ use crate::state::{State as EarsState, StateManager};
 use crate::streaming::StreamingConfig;
 use crate::streaming_engine::{StreamingEngine, StreamingEvent};
 use crate::vad::VadConfig;
-use crate::whisper::WhisperClient;
 use crate::KeyboardLayout;
 
 /// Initialize the terminal for TUI mode
@@ -113,30 +111,21 @@ pub async fn start_vad_pipeline(
     watch::Sender<TypingSettings>,
     tokio::task::JoinHandle<()>,
 )> {
-    // Create whisper client with language from config/keyboard layout
-    let language = KeyboardLayout::detect_language().or_else(|| config.language.clone());
-    let (server_url, model) = config.resolve_server(language.as_deref());
-    let configured_model = model.clone();
-    let continuous = (config.live_decoding == crate::config::LiveDecoding::Continuous).then(|| {
-        crate::continuous::ContinuousSpec {
-            server_url: server_url.to_string(),
-            api_key: config.api_key.clone(),
-            model: model.clone(),
-            language: language.clone(),
-            context: config.prompt.clone(),
-            rollback_words: config.live_rollback_words,
-            min_step_ms: config.min_step_ms(),
+    // The dictation language: chosen at runtime (`ears language`, "set
+    // language ..."), else the keyboard layout's, else the configured one.
+    // A raw language (IPA) keeps the word server for modes and commands.
+    let detected = KeyboardLayout::detect_language().or_else(|| config.language.clone());
+    let router = crate::language::Router::new(config, detected);
+    let language_state = crate::language::state_path();
+    let route = router.route(crate::language::load().as_deref());
+    let (server_url, configured_model) = config.resolve_server(route.word_language.as_deref());
+    let continuous = route.continuous.clone();
+    let whisper_client = route.words.clone();
+    if let Some(raw) = &route.raw {
+        if let Err(e) = raw.health_check().await {
+            tracing::warn!("Raw language server not reachable: {}", e);
         }
-    });
-    let whisper_client = Arc::new(
-        WhisperClient::new(server_url.to_string())
-            .with_language(language)
-            .with_api_key(config.api_key.clone())
-            .with_model(model)
-            .with_silence_filter(config.filter_silence_artifacts)
-            .with_speech_check_overlap_ms(config.speech_check_overlap_ms)
-            .with_prompt(config.prompt.clone()),
-    );
+    }
 
     // Health check
     whisper_client
@@ -195,6 +184,11 @@ pub async fn start_vad_pipeline(
     engine.set_event_sender(event_tx);
     engine.set_health(health.clone());
     engine.set_continuous(continuous);
+    engine.set_language_router(
+        router,
+        language_state,
+        config.live_decoding == crate::config::LiveDecoding::Continuous,
+    );
     // Known mishearings for that model join the phrase lists here, at load
     // time (docs/rfc/0002).
     let scaffold = crate::cs::Scaffold::load(asr_model.as_deref());

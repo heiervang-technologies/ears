@@ -280,6 +280,16 @@ pub enum Commands {
         colour: String,
     },
 
+    /// The dictation language: show it, or choose one (persisted; wins over
+    /// the keyboard layout). A code or a name: en, english, no, norsk, ipa,
+    /// or any `language_servers` key; `auto` follows the keyboard again.
+    /// The same as saying "set language ...". Running VAD picks it up at
+    /// the next utterance.
+    Language {
+        /// CODE | NAME | auto (default: show the current one)
+        language: Option<String>,
+    },
+
     /// Command mode: teach an action your phrasing. The next utterance in
     /// command mode becomes one of its anchors (it is not fired). Without
     /// ACTION, list the actions and how many anchors each has.

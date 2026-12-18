@@ -14,8 +14,8 @@ use cli::{Cli, Commands, CsAction, DeviceAction, VadAction};
 use ears::audio;
 use ears::Config;
 use ears::{
-    AudioFeedback, FileLock, KeyboardLayout, Notifications, ProcessManager, State as StateEnum,
-    StateManager, TextInput, WhisperClient,
+    AudioFeedback, FileLock, Notifications, ProcessManager, State as StateEnum, StateManager,
+    TextInput, WhisperClient,
 };
 use std::time::Duration;
 use url::Url;
@@ -269,6 +269,9 @@ async fn main() -> Result<()> {
                 Ok(resp) => anyhow::bail!("Running ears cannot switch colour: {resp}"),
                 Err(_) => anyhow::bail!("VAD is not running"),
             }
+        }
+        Some(Commands::Language { language }) => {
+            handle_language(&config, language.as_deref())?;
         }
         Some(Commands::Teach { action }) => {
             handle_teach(&config, action.as_deref())?;
@@ -946,10 +949,43 @@ fn mask_secret(secret: &str) -> String {
     format!("set ({}…{})", prefix, suffix)
 }
 
+/// `ears language [CODE|NAME|auto]`.
+fn handle_language(config: &Config, arg: Option<&str>) -> Result<()> {
+    if let Some(arg) = arg {
+        let Some(choice) = ears::language::parse_arg(arg, config) else {
+            anyhow::bail!(
+                "Unknown language {:?}: use a code (en, no, ipa, a language_servers key), a name, or auto",
+                arg
+            );
+        };
+        ears::language::save(choice.as_deref())?;
+    }
+    let chosen = ears::language::load();
+    if chosen.as_deref() == Some("ipa") && !config.language_servers.contains_key("ipa") {
+        eprintln!(
+            "Warning: no [language_servers.ipa] in the config: the default server gets \"ipa\" as its language hint"
+        );
+    }
+    let effective = ears::language::effective(config);
+    let (server, _) = config.resolve_server(effective.as_deref());
+    println!(
+        "language:{} (in effect: {}{}, server {})",
+        ears::language::label(chosen.as_deref()),
+        effective.as_deref().unwrap_or("auto-detect"),
+        if config.is_raw_language(effective.as_deref()) {
+            ", raw text; modes and commands still on the word server"
+        } else {
+            ""
+        },
+        server
+    );
+    Ok(())
+}
+
 /// Validate the active configuration: print a summary, check server health, and
 /// optionally transcribe a sample audio file. Exits non-zero on failure.
 async fn test_config(config: &Config, file: Option<&str>) -> Result<()> {
-    let language = KeyboardLayout::detect_language().or_else(|| config.language.clone());
+    let language = ears::language::effective(config);
     let (server_url, model) = config.resolve_server(language.as_deref());
 
     println!("Config:   {}", config.config_file().display());
@@ -1716,14 +1752,8 @@ async fn start_recording(
     tracing::info!("Starting recording");
 
     let health_start = std::time::Instant::now();
-    let language = KeyboardLayout::detect_language().or_else(|| config.language.clone());
-    let (server_url, model) = config.resolve_server(language.as_deref());
-    let client = WhisperClient::new(server_url.to_string())
-        .with_language(language)
-        .with_api_key(config.api_key.clone())
-        .with_model(model)
-        .with_silence_filter(config.filter_silence_artifacts)
-        .with_prompt(config.prompt.clone());
+    let language = ears::language::effective(config);
+    let client = config.whisper_client(language.as_deref());
     if client.health_check().await.is_err() {
         tracing::error!("Whisper server health check failed");
         AudioFeedback::beep_error().ok();
@@ -1952,20 +1982,17 @@ async fn stop_and_transcribe(
         .context("Failed to transition to Transcribing state")?;
 
     let lang_start = std::time::Instant::now();
-    let language = KeyboardLayout::detect_language().or_else(|| config.language.clone());
+    let language = ears::language::effective(config);
     tracing::info!("Language detection took {:?}", lang_start.elapsed());
     if let Some(ref lang) = language {
-        tracing::info!("Using language: {} (from keyboard layout)", lang);
+        tracing::info!("Using language: {}", lang);
     }
+    // A raw language (IPA) is typed as its server writes it.
+    let raw_language = config.is_raw_language(language.as_deref());
 
     let transcribe_start = std::time::Instant::now();
     let (server_url, model) = config.resolve_server(language.as_deref());
-    let client = WhisperClient::new(server_url.to_string())
-        .with_language(language.clone())
-        .with_api_key(config.api_key.clone())
-        .with_model(model.clone())
-        .with_silence_filter(config.filter_silence_artifacts)
-        .with_prompt(config.prompt.clone());
+    let client = config.whisper_client(language.as_deref());
     let grammar = config.active_grammar();
     // Only a recording that had a live preview has settled text to finish;
     // without one a full transcription is just as fast.
@@ -2007,6 +2034,8 @@ async fn stop_and_transcribe(
             // valid shell syntax and the filters would mangle it.
             let filtered_text = if config.bash_mode {
                 ears::bash::clean(&text)
+            } else if raw_language {
+                text.trim().to_string()
             } else {
                 config.text_filters.apply(&text, language.as_deref())
             };

@@ -1,7 +1,7 @@
 //! Push-to-talk ghost lifecycle, live decoding, observation, and final handoff.
 
 use anyhow::{Context, Result};
-use ears::{Config, KeyboardLayout, WhisperClient};
+use ears::Config;
 use std::time::Duration;
 
 /// Read-only visualization independent of the target app's preedit styling.
@@ -217,6 +217,9 @@ impl PreviewGhost<'_> {
     fn show(&mut self, text: String, frozen_bytes: usize) {
         let (text, frozen_bytes) = if self.config.bash_mode {
             (ears::bash::clean(&text), 0)
+        } else if self.config.is_raw_language(self.language.as_deref()) {
+            // Not words (IPA): shown as the server writes it.
+            (text, frozen_bytes)
         } else {
             ears::freeze::filtered(
                 &text,
@@ -417,14 +420,9 @@ pub(super) async fn run_ghost_preview(
     let partial = config.state_dir.join("ghost_toggle_partial.wav");
     let mut partial_cleanup = None;
 
-    let language = KeyboardLayout::detect_language().or_else(|| config.language.clone());
+    let language = ears::language::effective(config);
     let (server_url, model) = config.resolve_server(language.as_deref());
-    let client = WhisperClient::new(server_url.to_string())
-        .with_language(language.clone())
-        .with_api_key(config.api_key.clone())
-        .with_model(model.clone())
-        .with_silence_filter(config.filter_silence_artifacts)
-        .with_prompt(config.prompt.clone());
+    let client = config.whisper_client(language.as_deref());
     let grammar = config.active_grammar();
     let mut ghost = PreviewGhost {
         config,

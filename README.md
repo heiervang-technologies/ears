@@ -479,6 +479,56 @@ switch (it sounds like "right", the arrow key): say "write mode" or "typing". "S
 command a config may give it. `ears colour` takes the names too
 (`ears colour write`, `ears colour passive`, `ears colour stick`).
 
+### Language switching and IPA (VAD)
+
+The dictation language can be chosen by voice, hands-free, and by
+`ears language`:
+
+```bash
+ears language           # show it
+ears language ipa       # a code or a name: en, english, no, norsk, ipa, ...
+ears language auto      # follow the keyboard layout again
+```
+
+| where | say |
+|---|---|
+| write mode (blue) | "set language IPA", "Set language: English." (any utterance starting with "set language"; never typed) |
+| command mode (purple) | "config ipa", "set language english", or the name alone: "english", "IPA", "norwegian" |
+
+Names are matched without case or punctuation ("I.P.A.", "Ipa", "i p a");
+built-in names are in `src/language.rs`, and a language server's `names`
+adds more. The choice is kept in `$XDG_STATE_HOME/ears/language`
+(`EARS_LANGUAGE_STATE` overrides), so every ears process and restart sees
+it; it wins over the keyboard layout, which wins over `language`. Running
+VAD picks up a choice made with `ears language` at the next utterance.
+
+A language with an entry in `language_servers` uses that server; any other
+is sent to the default server as its language hint (Qwen3-ASR does `en` and
+`no` itself). A server whose output is not words sets `raw_text = true`:
+its text is typed as it comes, past `auto_correction`,
+`filter_silence_artifacts`, `text_filters` and the shell-prompt and command
+rewriting. IPA from [zipa-stream](zipa-stream/README.md):
+
+```toml
+[language_servers.ipa]
+server = "http://localhost:30193/"
+raw_text = true
+# names = ["phonemes"]   # more ways to say it
+```
+
+While a raw language is chosen, the control channel stays on words: VAD
+sends each dictated utterance to the default server and the raw one at the
+same time. Mode words, commands ("over", "scratch that"), and "set language
+english" are matched on the words; only when the words are not a command is
+the raw text typed. A command at the end of a sentence ("... over") does not
+apply in a raw language: the whole utterance is typed. The words also gate
+speech: when the word server hears nothing, nothing is typed. Command mode,
+standby, decisions and vision always use the word server. The live ghost
+preview (and `live_decoding = "continuous"` streaming) comes from the raw
+server, unfiltered. `sleep_on_language` does not apply while a raw language
+is chosen (IPA is for any language), and a shell prompt's bash grammar gives
+way to it.
+
 ### Subtitles (VAD)
 
 ```bash
