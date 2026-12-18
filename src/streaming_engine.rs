@@ -373,6 +373,48 @@ pub struct StreamingEngine {
     /// Focus lent to the window under the pointer for the utterance in
     /// progress; dropping it gives focus back.
     focus_borrow: Option<crate::focus_target::FocusBorrow>,
+    /// Runtime language selection ([`crate::language`]); None: the
+    /// language and server are fixed (tests, ws-listen).
+    languages: Option<Languages>,
+    /// In IPA mode: the raw language's decoder, whose text is typed in
+    /// place of the words `whisper_client` hears.
+    raw_client: Option<Arc<WhisperClient>>,
+    /// Fade to idle (white) after this long without speech
+    /// (`vad.idle_after_s`); None: never.
+    idle_after: Option<std::time::Duration>,
+    /// The last speech, mode switch or start: the zero of `idle_after`.
+    last_activity: Instant,
+    /// Blue, orange and green switch the route (`haios-voice-route`);
+    /// tests turn that off.
+    voice_route: bool,
+}
+
+/// The engine's runtime language selection.
+struct Languages {
+    router: crate::language::Router,
+    /// Where the choice is persisted (`ears language`, other processes).
+    state: Option<PathBuf>,
+    /// The choice applied now (`None`: auto); `None` before the first.
+    applied: Option<crate::language::Choice>,
+    /// Live decoding is continuous: the preview follows the route.
+    continuous: bool,
+    /// The words' live preview for the chosen language.
+    word_spec: Option<crate::continuous::ContinuousSpec>,
+    /// IPA mode's decoder: `language_servers.ipa` with `raw_text`.
+    ipa: Option<crate::language::RawRoute>,
+}
+
+/// The language server IPA mode (orange) types with.
+pub const IPA: &str = "ipa";
+
+/// A task aborted when dropped: an utterance that turns out to be a
+/// command does not keep its raw decode running.
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 impl StreamingEngine {
@@ -461,7 +503,196 @@ impl StreamingEngine {
             cs_journal: None,
             focus: None,
             focus_borrow: None,
+            languages: None,
+            raw_client: None,
+            idle_after: None,
+            last_activity: Instant::now(),
+            // Never from a test: it would switch the desktop's route.
+            voice_route: !cfg!(test),
         })
+    }
+
+    /// Choose the dictation language at runtime: by voice ("set language
+    /// ipa"), and by `ears language` through the file at `state`, read as
+    /// each utterance begins. Applies the persisted choice now.
+    pub fn set_language_router(
+        &mut self,
+        router: crate::language::Router,
+        state: Option<PathBuf>,
+        continuous: bool,
+    ) {
+        let ipa = router.raw(IPA);
+        self.languages = Some(Languages {
+            router,
+            state,
+            applied: None,
+            continuous,
+            word_spec: self.continuous.clone(),
+            ipa,
+        });
+        self.refresh_language();
+    }
+
+    /// Pick up a choice made elsewhere (`ears language`, another process).
+    fn refresh_language(&mut self) {
+        let Some(languages) = &self.languages else {
+            return;
+        };
+        let chosen = languages
+            .state
+            .as_deref()
+            .and_then(crate::language::load_from);
+        if languages.applied.as_ref() != Some(&chosen) {
+            self.apply_language(chosen);
+        }
+    }
+
+    /// Decode the words in `chosen` (`None`: auto; a raw language counts
+    /// as none, it is IPA mode's): their server, hint and live preview.
+    fn apply_language(&mut self, chosen: crate::language::Choice) {
+        let Some(languages) = self.languages.as_mut() else {
+            return;
+        };
+        let route = languages.router.route(chosen.as_deref());
+        info!(
+            "Language: {} ({:?})",
+            crate::language::label(chosen.as_deref()),
+            route
+        );
+        languages.applied = Some(chosen);
+        languages.word_spec = route.continuous;
+        self.whisper_client = route.words;
+        self.language = route.language;
+        self.route_preview();
+    }
+
+    /// Point the live preview at the server whose text is shown: the raw
+    /// one in IPA mode, the words' otherwise. Reconnects only on a change.
+    fn route_preview(&mut self) {
+        let Some(languages) = self.languages.as_ref() else {
+            return;
+        };
+        if !languages.continuous {
+            return;
+        }
+        let spec = match (&self.raw_client, &languages.ipa) {
+            (Some(_), Some(ipa)) => ipa.continuous.clone(),
+            _ => languages.word_spec.clone(),
+        };
+        let changed = match (&self.continuous, &spec) {
+            (Some(a), Some(b)) => a.server_url != b.server_url || a.language != b.language,
+            (a, b) => a.is_some() != b.is_some(),
+        };
+        if changed {
+            self.set_continuous(spec);
+        }
+    }
+
+    /// Fade to idle after `after` without speech (`vad.idle_after_s`);
+    /// None never fades.
+    pub fn set_idle_after(&mut self, after: Option<std::time::Duration>) {
+        self.idle_after = after.filter(|d| !d.is_zero());
+        self.last_activity = Instant::now();
+    }
+
+    /// Fade to idle (white) when nothing was said for `idle_after`: every
+    /// mode but idle itself, mute and an open decision.
+    fn fade_when_idle(&mut self) {
+        let Some(after) = self.idle_after else {
+            return;
+        };
+        if self.vad_detector.is_probably_speaking() || self.vad_detector.is_speaking() {
+            self.last_activity = Instant::now();
+            return;
+        }
+        if self.last_activity.elapsed() < after
+            || self.mode.is_standby()
+            || self.mode.is_mute()
+            || self.claimed
+            || self.deciding()
+        {
+            return;
+        }
+        info!(
+            "Nothing said for {:?}: {} fades to idle",
+            after,
+            self.mode.kind().label()
+        );
+        self.set_mode(crate::vad_mode::Mode::Standby);
+        self.ghost_clear();
+        crate::desktop::AudioFeedback::beep_toggle_off().ok();
+        self.send_event(StreamingEvent::VoiceCommand {
+            name: "idle".into(),
+            text: String::new(),
+        });
+    }
+
+    /// The language choice heard in `heard`: persisted, applied, and
+    /// confirmed like other commands (cue, subtitle, event, log). A raw
+    /// language ("set language ipa") is IPA mode instead; a word language
+    /// said in IPA mode goes back to write mode.
+    async fn select_language(&mut self, request: crate::language::Request, heard: &str) {
+        use crate::language::Request;
+        let chosen = match request {
+            Request::Set(chosen) => chosen,
+            Request::Unknown(name) => {
+                warn!("Set language: no language called {:?}", name);
+                crate::desktop::AudioFeedback::beep_error().ok();
+                self.discard_showing(heard, &format!("unknown language {name:?}"));
+                return;
+            }
+        };
+        let raw = chosen
+            .as_deref()
+            .zip(self.languages.as_ref())
+            .is_some_and(|(code, l)| l.router.is_raw(code));
+        if raw {
+            if self.colour_available(crate::colour_mode::Colour::Orange) {
+                self.switch_to_colour(crate::colour_mode::Colour::Orange, heard)
+                    .await;
+            } else {
+                warn!(
+                    "Set language {:?}: no [language_servers.ipa] with raw_text",
+                    chosen
+                );
+                crate::desktop::AudioFeedback::beep_error().ok();
+                self.discard_showing(heard, "no IPA language server");
+            }
+            return;
+        }
+        let label = crate::language::label(chosen.as_deref()).to_string();
+        info!("Set language {} ({:?})", label, heard);
+        if let Some(path) = self.languages.as_ref().and_then(|l| l.state.as_deref()) {
+            if let Err(e) = crate::language::save_to(path, chosen.as_deref()) {
+                warn!("Failed to persist the language: {}", e);
+            }
+        }
+        self.apply_language(chosen);
+        if self.mode.is_ipa() {
+            self.set_mode(crate::vad_mode::Mode::Dictation);
+        }
+        crate::desktop::AudioFeedback::beep_done().ok();
+        self.send_event(StreamingEvent::VoiceCommand {
+            name: format!("language:{label}"),
+            text: heard.to_string(),
+        });
+    }
+
+    /// Whether `heard` asks for a language: in dictation only "set
+    /// language ...", in command mode also "config X" and a bare name.
+    fn language_request(&self, heard: &str, command: bool) -> Option<crate::language::Request> {
+        let router = &self.languages.as_ref()?.router;
+        if command {
+            crate::language::command_request(heard, router.names(), router.codes())
+        } else {
+            crate::language::dictation_request(heard, router.names(), router.codes())
+        }
+    }
+
+    /// The raw decoder, when this utterance is IPA dictation.
+    fn raw_dictation(&mut self) -> Option<Arc<WhisperClient>> {
+        let ipa = self.mode.is_ipa() && self.guided_grammar.is_none() && !self.deciding();
+        self.raw_client.clone().filter(|_| ipa)
     }
 
     pub fn set_health(&mut self, health: crate::health::PipelineHealth) {
@@ -508,6 +739,7 @@ impl StreamingEngine {
         // in vision mode, where words describe what to find.
         if self.ghost.is_some()
             && !self.mode.is_standby()
+            && !self.mode.is_mute()
             && !self.deciding()
             && !self.mode.is_vision()
         {
@@ -523,6 +755,7 @@ impl StreamingEngine {
         // dictation needs it again.
         self.ghost_stream_link();
         self.aim_early_end();
+        self.fade_when_idle();
 
         if let Some(segment) = segment {
             let processed = self.process_segment(segment).await;
@@ -552,7 +785,7 @@ impl StreamingEngine {
             || self.typing_mode == TypingMode::None
             || self.claimed
             || self.typing_suspended
-            || !matches!(self.mode, crate::vad_mode::Mode::Dictation)
+            || !self.mode.is_dictating()
             || self.deciding()
         {
             return;
@@ -934,7 +1167,9 @@ impl StreamingEngine {
 
         // Fire SpeechProbable on first speech frames (before min duration met)
         if is_probable && !self.was_probably_speaking {
-            // An utterance begins: pick its grammar before any partial.
+            // An utterance begins: pick its language and grammar before
+            // any partial.
+            self.refresh_language();
             self.aim_grammar();
             if self.say_echo.enabled {
                 self.say_playing = self.say_echo.playing();
@@ -1042,7 +1277,9 @@ impl StreamingEngine {
                 self.apply_wake(wake, "");
                 return Ok(());
             }
-            crate::wake::AudioVerdict::NotWake if self.mode.is_standby() && !self.deciding() => {
+            crate::wake::AudioVerdict::NotWake
+                if self.mode.is_mute() || (self.mode.is_standby() && !self.deciding()) =>
+            {
                 return Ok(())
             }
             _ => {}
@@ -1090,13 +1327,29 @@ impl StreamingEngine {
         }
         // A decision also hears by embedding: keep the audio.
         let mut segment_file: Option<tempfile::TempPath> = None;
-        let decision_audio = if self.deciding() {
+        // Mute keeps even a decision waiting: nothing is heard for anyone.
+        let decision_audio = if !self.mode.is_mute() && self.deciding() {
             let file = save_temp_wav(self, &segment.samples)?;
             let audio = std::fs::read(&file).ok();
             segment_file = Some(file);
             audio
         } else {
             None
+        };
+
+        // A raw language (IPA): the raw server hears the utterance at the
+        // same time as the word server below. The words decide modes and
+        // commands; when they are none, the raw text is typed.
+        let raw_decode = match self.raw_dictation() {
+            Some(client) => {
+                let file = save_temp_wav(self, &segment.samples)?;
+                Some(AbortOnDrop(tokio::spawn(async move {
+                    let text = client.transcribe(&file).await;
+                    drop(file);
+                    text
+                })))
+            }
+            None => None,
         };
 
         // Transcribe with Whisper. In bash mode a guided grammar routes the
@@ -1117,7 +1370,8 @@ impl StreamingEngine {
         let mut final_by = "http";
         let mut early_heard: Option<Option<bool>> = None;
         let live_final = match streamed_id {
-            Some(id) if !self.final_correction && !verify => {
+            // The live stream decodes the raw language, not the words.
+            Some(id) if !self.final_correction && !verify && raw_decode.is_none() => {
                 match self.final_from_partial(id, speech_end_ms, waited) {
                     Some((text, how)) => {
                         info!(
@@ -1263,6 +1517,11 @@ impl StreamingEngine {
         // Clean up temp file (if one was created)
         drop(segment_file);
 
+        if self.mode.is_mute() {
+            self.muted_heard(&transcript).await;
+            return Ok(());
+        }
+
         // An agent's own voice from the speakers, not the user's.
         let transcript = if self.say_echo.enabled && !transcript.is_empty() {
             use crate::say_echo::{self, Echo};
@@ -1302,7 +1561,12 @@ impl StreamingEngine {
 
         // Checked before the filters, which strip what tells languages apart.
         // Only with commands on: the wake phrases are the way back.
-        if self.commands.enabled && !self.mode.is_standby() && self.guided_grammar.is_none() {
+        // Not while dictating a raw language: IPA is for any language.
+        if self.commands.enabled
+            && !self.mode.is_standby()
+            && self.guided_grammar.is_none()
+            && raw_decode.is_none()
+        {
             let heard = &transcript;
             if let Some(language) = self
                 .commands
@@ -1416,6 +1680,17 @@ impl StreamingEngine {
             return Ok(());
         }
 
+        // "Set language ...": the language changes, nothing is typed.
+        if !self.mode.is_standby() && !self.mode.is_dev() && !self.mode.is_vision() {
+            if let Some(request) = self.language_request(&transcript, false) {
+                let decided = Instant::now();
+                self.subtitle_command(&transcript);
+                self.select_language(request, &transcript).await;
+                self.dictation_command_timed("language", &transcript, asr_done, decided);
+                return Ok(());
+            }
+        }
+
         // A run command with `resume = true` is a wake phrase that also acts,
         // so it comes before the wake phrases: config can't remove a built-in
         // one ("ears on"), but can give it an action this way.
@@ -1475,6 +1750,9 @@ impl StreamingEngine {
         let transcript = match self.commands.parse(&transcript) {
             _ if guided_command => transcript,
             Some(crate::commands::Command::Literal(rest)) => rest,
+            // A raw language types the whole utterance: its text cannot be
+            // cut where the words' tail command begins.
+            None if raw_decode.is_some() => transcript,
             None => match self.commands.parse_tail(&transcript) {
                 Some((body, crate::commands::Command::Literal(_))) => body,
                 Some((body, command)) => {
@@ -1520,6 +1798,15 @@ impl StreamingEngine {
                 }
             }
         }
+        // The words were no command: type the raw language's text instead,
+        // as its server wrote it (no word filters).
+        let transcript = match raw_decode {
+            Some(task) => match self.raw_text(task, &transcript).await {
+                Some(text) => text,
+                None => return Ok(()),
+            },
+            None => transcript,
+        };
         let accumulated_before = self.accumulated_text.len();
         let accumulated_chars_before = self.accumulated_text.chars().count();
         let newly_committed = self.commit_transcript(&transcript);
@@ -1637,6 +1924,70 @@ impl StreamingEngine {
         );
 
         Ok(())
+    }
+
+    /// Mute (red): only the wake phrase and colour words act. Nothing else
+    /// of what was heard is logged, captioned or published.
+    async fn muted_heard(&mut self, transcript: &str) {
+        if transcript.is_empty() {
+            return;
+        }
+        if let Some(wake) = self.wake.check_transcript(transcript) {
+            self.apply_wake(wake, transcript);
+            return;
+        }
+        if let Some(colour) =
+            crate::colour_mode::Colour::parse(transcript).filter(|c| self.colour_available(*c))
+        {
+            self.switch_to_colour(colour, transcript).await;
+            return;
+        }
+        debug!("Muted: utterance ignored");
+    }
+
+    /// The raw decode's text for an utterance whose words (`heard`) were
+    /// not a command; None (and the utterance discarded) when it failed or
+    /// heard nothing.
+    async fn raw_text(
+        &mut self,
+        mut task: AbortOnDrop<Result<String, crate::whisper::WhisperError>>,
+        heard: &str,
+    ) -> Option<String> {
+        let started = Instant::now();
+        let result = (&mut task.0).await;
+        match result {
+            Ok(Ok(text)) if !text.trim().is_empty() => {
+                let text = text.trim().to_string();
+                info!(
+                    "Raw text (waited {} ms): {:?} for {:?}",
+                    started.elapsed().as_millis(),
+                    text,
+                    heard
+                );
+                Some(text)
+            }
+            Ok(Ok(_)) | Ok(Err(crate::whisper::WhisperError::EmptyTranscription)) => {
+                self.ghost_clear();
+                self.discard_showing(heard, "the raw server heard nothing");
+                None
+            }
+            Ok(Err(e)) => {
+                warn!("Raw transcription error: {}", e);
+                self.send_event(StreamingEvent::Error(format!(
+                    "Raw transcription error: {}",
+                    e
+                )));
+                self.ghost_clear();
+                self.discard_showing(heard, "raw transcription failed");
+                None
+            }
+            Err(e) => {
+                warn!("Raw transcription task failed: {}", e);
+                self.ghost_clear();
+                self.discard_showing(heard, "raw transcription failed");
+                None
+            }
+        }
     }
 
     /// Execute a spoken command in place of typing the utterance.
@@ -2095,7 +2446,11 @@ impl StreamingEngine {
                 self.command_paths.is_some(),
             )),
             Mode::Command(state) => Some(state.mode.phrases()),
-            Mode::Standby | Mode::Vision | Mode::Dev => None,
+            Mode::Ipa => Some(crate::endpoint::dictation_phrases(
+                &self.commands,
+                self.command_paths.is_some(),
+            )),
+            Mode::Standby | Mode::Vision | Mode::Dev | Mode::Mute => None,
         }
         .filter(|p| !p.is_empty())
         .map(Arc::new);
@@ -2134,7 +2489,28 @@ impl StreamingEngine {
         use crate::vad_mode::ModeKind;
         let from = std::mem::replace(&mut self.mode, to);
         self.exact_phrases = None;
+        self.last_activity = Instant::now();
         let (old, new) = (from.kind(), self.mode.kind());
+        // IPA mode types the raw server's text, and previews it.
+        let ipa = self
+            .mode
+            .is_ipa()
+            .then(|| {
+                self.languages
+                    .as_ref()?
+                    .ipa
+                    .as_ref()
+                    .map(|r| r.client.clone())
+            })
+            .flatten();
+        if ipa.is_some() != self.raw_client.is_some() {
+            self.raw_client = ipa;
+            if self.raw_client.is_some() {
+                // Typed as the raw server writes it: no shell grammar.
+                self.use_grammar(None);
+            }
+            self.route_preview();
+        }
         // Dropping command mode's state also stops loading its anchors.
         drop(from);
         let sub = match (new, self.buffer) {
@@ -2167,7 +2543,7 @@ impl StreamingEngine {
                     }
                 }
             }
-            ModeKind::Dictation | ModeKind::Standby => {}
+            ModeKind::Dictation | ModeKind::Standby | ModeKind::Ipa | ModeKind::Mute => {}
         }
     }
 
@@ -2200,6 +2576,7 @@ impl StreamingEngine {
         }
         self.set_mode(match to {
             ModeKind::Standby => Mode::Standby,
+            ModeKind::Mute => Mode::Mute,
             _ => Mode::Dictation,
         });
         self.ghost_clear();
@@ -2447,7 +2824,7 @@ impl StreamingEngine {
     fn send_event(&self, event: StreamingEvent) {
         // In standby nothing is dictated: no cues, no ducking, nothing for
         // socket consumers, except the switch back.
-        if self.mode.is_standby()
+        if (self.mode.is_standby() || self.mode.is_mute())
             && matches!(
                 event,
                 StreamingEvent::SpeechProbable
@@ -2546,7 +2923,11 @@ impl StreamingEngine {
     /// Update text filters and language
     pub fn set_text_filters(&mut self, filters: TextFilters, language: Option<String>) {
         self.text_filters = filters;
-        self.language = language;
+        // With runtime selection the route says which language the words
+        // are in ([`Self::apply_language`]).
+        if self.languages.is_none() {
+            self.language = language;
+        }
     }
 
     /// Keep every transcribed utterance as a WAV in `dir` and report its path
@@ -2579,6 +2960,11 @@ impl StreamingEngine {
     /// shell prompt is bash, unless ears is standing by (the wake phrase
     /// must stay hearable) or typing is off (nothing reaches the prompt).
     fn aim_grammar(&mut self) {
+        if self.raw_client.is_some() {
+            // A raw language is typed as its server writes it.
+            self.use_grammar(None);
+            return;
+        }
         if self.configured_grammar.is_some() {
             return;
         }
@@ -2654,6 +3040,7 @@ impl StreamingEngine {
         match colour {
             Colour::Pink => self.vision_enabled,
             Colour::Dev => self.dev_command.is_some(),
+            Colour::Orange => self.languages.as_ref().is_some_and(|l| l.ipa.is_some()),
             _ => true,
         }
     }
@@ -2688,9 +3075,11 @@ impl StreamingEngine {
             return Mode::Decide;
         }
         match self.mode.kind() {
-            ModeKind::Standby => Mode::Standby,
+            ModeKind::Standby | ModeKind::Mute => Mode::Standby,
             ModeKind::Command => Mode::Command,
-            ModeKind::Dictation | ModeKind::Vision | ModeKind::Dev => Mode::Dictation,
+            ModeKind::Dictation | ModeKind::Ipa | ModeKind::Vision | ModeKind::Dev => {
+                Mode::Dictation
+            }
         }
     }
 
@@ -2735,15 +3124,23 @@ impl StreamingEngine {
             colour.label(),
             colour.name()
         );
+        if !self.colour_available(colour) {
+            // Orange without an IPA server, pink or dev switched off.
+            warn!("{} is not set up here", colour.label());
+            crate::desktop::AudioFeedback::beep_error().ok();
+            return;
+        }
+        // Out of idle and mute as a wake phrase would, into dictation first.
+        let asleep = self.mode.is_standby() || self.mode.is_mute();
         if colour == Colour::Pink {
-            if self.mode.is_standby() {
+            if asleep {
                 self.apply_wake(crate::wake::Wake::On, heard);
             }
             self.enter_vision_mode();
             return;
         }
         if colour == Colour::Dev {
-            if self.mode.is_standby() {
+            if asleep {
                 self.apply_wake(crate::wake::Wake::On, heard);
             }
             self.enter_dev_mode();
@@ -2752,12 +3149,21 @@ impl StreamingEngine {
         self.leave_vision_mode();
         self.leave_dev_mode();
         match colour {
-            Colour::Orange => {
-                self.apply_wake(crate::wake::Wake::Off, heard);
+            Colour::White => {
+                if self.mode.is_mute() {
+                    self.go_quiet(crate::vad_mode::Mode::Standby, "standby", heard);
+                } else {
+                    self.apply_wake(crate::wake::Wake::Off, heard);
+                }
                 return;
             }
-            Colour::Purple => {
-                if self.mode.is_standby() {
+            Colour::Red => {
+                self.leave_command_mode();
+                self.go_quiet(crate::vad_mode::Mode::Mute, "mute", heard);
+                return;
+            }
+            Colour::Yellow => {
+                if asleep {
                     self.apply_wake(crate::wake::Wake::On, heard);
                 }
                 if !self.mode.is_command() {
@@ -2767,18 +3173,24 @@ impl StreamingEngine {
                 }
                 return;
             }
-            Colour::Blue | Colour::Yellow | Colour::Pink | Colour::Dev => {}
+            Colour::Blue | Colour::Orange | Colour::Green | Colour::Pink | Colour::Dev => {}
         }
-        if self.mode.is_standby() {
+        if asleep {
             self.apply_wake(crate::wake::Wake::On, heard);
         }
         self.leave_command_mode();
-        let yellow = colour == Colour::Yellow;
+        self.set_mode(if colour == Colour::Orange {
+            crate::vad_mode::Mode::Ipa
+        } else {
+            crate::vad_mode::Mode::Dictation
+        });
+        let green = colour == Colour::Green;
         // haios-voice-route owns the route: it switches typing and starts
-        // the talking stick listener for yellow, and stops that same
-        // listener for blue. Starting one here, as before, left it running
-        // after "blue", so speech was typed and sent to the stick at once.
-        let route = if yellow { "stick" } else { "cursor" };
+        // the talking stick listener for green, and stops that same
+        // listener for blue and orange. Starting one here, as before, left
+        // it running after "blue", so speech was typed and sent to the
+        // stick at once.
+        let route = if green { "stick" } else { "cursor" };
         let argv: Vec<String> = if crate::colour_mode::on_path(crate::colour_mode::VOICE_ROUTE) {
             [
                 "env",
@@ -2796,16 +3208,34 @@ impl StreamingEngine {
             vec![
                 ears,
                 "typing".into(),
-                if yellow { "off" } else { "on" }.into(),
+                if green { "off" } else { "on" }.into(),
             ]
         };
-        if let Err(e) = crate::commands::spawn_detached(&argv) {
+        if !self.voice_route {
+            debug!("Route switch skipped: {:?}", argv);
+        } else if let Err(e) = crate::commands::spawn_detached(&argv) {
             warn!("Cannot switch to the {} route: {}", route, e);
         }
         self.ghost_clear();
         crate::desktop::AudioFeedback::beep_done().ok();
         self.send_event(StreamingEvent::VoiceCommand {
             name: format!("colour-{}", colour.name()),
+            text: heard.to_string(),
+        });
+    }
+
+    /// Into idle or mute (`to`), cued and published as `name`.
+    fn go_quiet(&mut self, to: crate::vad_mode::Mode, name: &str, heard: &str) {
+        if self.mode.kind() == to.kind() {
+            crate::desktop::AudioFeedback::beep_toggle_off().ok();
+            return;
+        }
+        self.set_mode(to);
+        self.ghost_clear();
+        info!("VAD {}", self.mode.kind().label());
+        crate::desktop::AudioFeedback::beep_toggle_off().ok();
+        self.send_event(StreamingEvent::VoiceCommand {
+            name: name.to_string(),
             text: heard.to_string(),
         });
     }
@@ -2984,10 +3414,10 @@ impl StreamingEngine {
     /// standby, orange from any other mode.
     pub async fn request_colour(&mut self, colour: Option<crate::colour_mode::Colour>) {
         use crate::colour_mode::Colour;
-        let colour = colour.unwrap_or(if self.mode.is_standby() {
+        let colour = colour.unwrap_or(if self.mode.is_standby() || self.mode.is_mute() {
             Colour::Blue
         } else {
-            Colour::Orange
+            Colour::White
         });
         self.switch_to_colour(colour, "").await;
     }
@@ -3242,7 +3672,7 @@ impl StreamingEngine {
         // anchors load the server is busy with them and nothing is routed
         // by embedding: the words alone.
         let started = Instant::now();
-        let embedding = ready.then(|| {
+        let mut embedding = ready.then(|| {
             tokio::spawn(async move {
                 let u = embedder.audio(&bytes).await;
                 (u, Instant::now())
@@ -3271,6 +3701,18 @@ impl StreamingEngine {
                 String::new()
             }
         };
+        // "config ipa", "set language english", "IPA": the language, not
+        // an action.
+        if let Some(request) = self.language_request(&words, true) {
+            if let Some(task) = embedding.take() {
+                task.abort();
+            }
+            self.subtitle_fired(&words, "language");
+            self.select_language(request, &words).await;
+            timing.action_ms = Some(clock.ms(Instant::now()));
+            info!("Command timing: {} (language)", timing);
+            return;
+        }
         // An action's exact words fire it now: the embedding could only
         // agree, or lose to them (see `combine`). It still comes in for the
         // record and to teach the voice, after the action.

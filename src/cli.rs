@@ -269,15 +269,38 @@ pub enum Commands {
         action: String,
     },
 
-    /// Switch the VAD mode by its colour or name, as saying it does: orange
-    /// or passive (standby), blue or write (dictation), yellow or stick
-    /// (talking stick), purple or command, pink or vision. `toggle` goes
-    /// between passive and write: a key for "stop typing / type again".
+    /// Switch the VAD mode by its colour or name, as saying it does: white
+    /// or idle (listening, nothing typed), blue or write (dictation), orange
+    /// or ipa (dictation typed as IPA), yellow or command, green or stick
+    /// (talking stick), red or mute (nothing heard but the wake phrase),
+    /// pink or vision. Purple (a decision) is opened by `ears decide` only.
+    /// `toggle` goes between idle and write: a key for "stop typing / type
+    /// again".
     Colour {
-        /// toggle | orange | blue | yellow | purple | pink, or a name:
-        /// passive | write | stick | command | vision ("... mode" too)
+        /// toggle | white | blue | orange | yellow | green | red | pink, or a
+        /// name: idle | passive | write | ipa | command | stick | mute |
+        /// vision ("... mode" too)
         #[arg(value_parser = colour_arg)]
         colour: String,
+    },
+
+    /// Mute (red): nothing is typed, transcribed for anyone or captioned
+    /// until the wake phrase or a colour word. `off` goes to write mode.
+    /// The same as `ears colour red`.
+    Mute {
+        /// on | off (default: on)
+        #[arg(default_value = "on", value_parser = ["on", "off"])]
+        action: String,
+    },
+
+    /// The dictation language: show it, or choose one (persisted; wins over
+    /// the keyboard layout). A code or a name: en, english, no, norsk, ipa,
+    /// or any `language_servers` key; `auto` follows the keyboard again.
+    /// The same as saying "set language ...". Running VAD picks it up at
+    /// the next utterance.
+    Language {
+        /// CODE | NAME | auto (default: show the current one)
+        language: Option<String>,
     },
 
     /// Command mode: teach an action your phrasing. The next utterance in
@@ -447,8 +470,8 @@ fn colour_arg(arg: &str) -> Result<String, String> {
     ears::colour_mode::Colour::from_cli(arg)
         .map(|c| c.name().to_string())
         .ok_or_else(|| {
-            "expected toggle, orange|passive, blue|write, yellow|stick, \
-             purple|command or pink|vision"
+            "expected toggle, white|idle, blue|write, orange|ipa, yellow|command, \
+             green|stick, red|mute or pink|vision"
                 .to_string()
         })
 }
@@ -495,12 +518,15 @@ mod tests {
         assert_eq!(colour("blue").as_deref(), Some("blue"));
         assert_eq!(colour("write").as_deref(), Some("blue"));
         assert_eq!(colour("write mode").as_deref(), Some("blue"));
-        assert_eq!(colour("passive").as_deref(), Some("orange"));
-        assert_eq!(colour("stick").as_deref(), Some("yellow"));
-        assert_eq!(colour("command").as_deref(), Some("purple"));
+        assert_eq!(colour("passive").as_deref(), Some("white"));
+        assert_eq!(colour("idle").as_deref(), Some("white"));
+        assert_eq!(colour("ipa").as_deref(), Some("orange"));
+        assert_eq!(colour("stick").as_deref(), Some("green"));
+        assert_eq!(colour("command").as_deref(), Some("yellow"));
+        assert_eq!(colour("mute").as_deref(), Some("red"));
         assert_eq!(colour("vision").as_deref(), Some("pink"));
         assert_eq!(colour("toggle").as_deref(), Some("toggle"));
-        assert_eq!(colour("green"), None);
+        assert_eq!(colour("purple"), None);
         assert_eq!(colour("call"), None);
     }
 

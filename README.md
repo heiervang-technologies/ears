@@ -368,8 +368,8 @@ never uses the grammar, so the wake phrase still works.
 
 ### Command mode (VAD)
 
-Say "command" on its own and VAD switches to command mode: the ears light
-turns violet and nothing is typed. Each utterance is heard two ways at once:
+Say "command" (or "yellow") on its own and VAD switches to command mode: the
+ears light turns yellow and nothing is typed. Each utterance is heard two ways at once:
 transcribed, and its raw audio embedded with embeddinggemma2 (a llama-server).
 Words that are an action's name or one of its phrasings in
 `~/.config/ears/actions.toml` fire it at once. Otherwise the audio and the
@@ -378,7 +378,7 @@ either alone, fires, and two that disagree fire nothing. The words only count
 if they arrive within 1.5 s; after that the embedding decides alone. The file
 ships with keys (enter, escape, tab, arrows) and media controls and takes any
 number of `keys`/`run` actions. Say "command" again to go back to dictation,
-or "out" (or "passive") to drop to passive mode (standby, orange).
+or "out" (or "idle", "white") to drop to idle mode (white).
 An action with `exact = true` fires only on its exact words, never on how it
 sounds or what it means: for things a misfire would quietly leave changed,
 like the keyboard layout or notifications off.
@@ -460,24 +460,87 @@ configured servers and prints the meters, for tuning.
 ### Mode names and colour words (VAD)
 
 Each mode has a name and the colour the ears light shows for it; say either
-on its own to switch to that mode, from any mode including passive and
+on its own to switch to that mode, from any mode including idle, mute and
 command mode:
 
 | name | say | colour | what happens |
 |---|---|---|---|
-| passive mode | passive, passive mode, orange | orange | standby: only the wake phrase acts |
+| idle mode | white, idle, idle mode, passive, standby | white | listening and captioned, nothing typed; mode words, the wake phrase and run commands act |
 | write mode | write mode, typing, typing mode, type mode, blue, cyan | blue | dictation: typed where the cursor is |
-| stick mode | yellow | yellow | the talking stick (typing off, `haios-voice-route stick`) |
-| command mode | command, command mode, purple, violet | violet | command mode |
+| ipa mode | orange, ipa mode, "config ipa", "set language ipa" | orange | dictation typed as IPA (below) |
+| command mode | command, command mode, yellow | yellow | command mode |
+| stick mode | green | green | the talking stick (typing off, `haios-voice-route stick`); green is also an agent calling |
+| mute mode | red, mute mode, mute ears, ears mute | red | nothing typed, captioned, published or logged; only the wake phrase and colour words act |
 | vision mode | vision, vision mode, look, pink, magenta | pink | vision mode (when enabled) |
-| call mode | (an agent rings: talking-stick grab) | green | an agent is calling |
-| decision mode | (an agent asks: `ears decide`) | red | a decision (reply mode) is open |
+| decision mode | (an agent asks: `ears decide`) | purple | a decision (reply mode) is open |
 
 A mode name or colour word said alone is therefore never typed: to type the
 single word "typing", say it inside a sentence. Plain "write" is not a
-switch (it sounds like "right", the arrow key): say "write mode" or "typing". "Stick mode" is left to the run
-command a config may give it. `ears colour` takes the names too
-(`ears colour write`, `ears colour passive`, `ears colour stick`).
+switch (it sounds like "right", the arrow key): say "write mode" or "typing".
+"mute" alone is not a switch either (configs have it for the sound). "Stick
+mode" is left to the run command a config may give it. `ears colour` takes
+the names too (`ears colour write`, `ears colour idle`, `ears colour mute`,
+`ears colour stick`), and `ears mute [on|off]` is red or blue.
+
+The wake phrase ("ears on") brings idle and mute back to write mode; "ears
+off" goes to idle, except from mute, which it keeps. Mute still sends each
+utterance to the ASR server to find the wake phrase, but nothing of it is
+kept.
+
+After `idle_after_s` seconds without speech (`[vad]`, default 120, 0 never)
+every mode fades to idle (white), except mute and an open decision.
+
+### Language switching and IPA mode (VAD)
+
+The dictation language can be chosen by voice, hands-free, and by
+`ears language`:
+
+```bash
+ears language           # show it
+ears language norsk     # a code or a name: en, english, no, norsk, ...
+ears language auto      # follow the keyboard layout again
+ears language ipa       # IPA mode (orange) in the running VAD
+```
+
+| where | say |
+|---|---|
+| write or IPA mode (blue, orange) | "Set language: English." (any utterance starting with "set language"; never typed) |
+| command mode (yellow) | "config english", "set language english", or the name alone: "english", "norwegian" |
+
+Names are matched without case or punctuation; built-in names are in
+`src/language.rs`, and a language server's `names` adds more. The choice is
+kept in `$XDG_STATE_HOME/ears/language` (`EARS_LANGUAGE_STATE` overrides), so
+every ears process and restart sees it; it wins over the keyboard layout,
+which wins over `language`. Running VAD picks up a choice made with `ears
+language` at the next utterance. A language with an entry in
+`language_servers` uses that server; any other is sent to the default
+server as its language hint (Qwen3-ASR does `en` and `no` itself).
+
+A server whose output is not words sets `raw_text = true`: its text is typed
+as it comes, past `auto_correction`, `filter_silence_artifacts`,
+`text_filters` and the shell-prompt and command rewriting. Such a language
+is a mode, not a language to dictate in. IPA mode (orange) types with
+`language_servers.ipa`, e.g. [zipa-stream](zipa-stream/README.md):
+
+```toml
+[language_servers.ipa]
+server = "http://localhost:30193/"
+raw_text = true
+# names = ["phonemes"]   # more ways to say it
+```
+
+"Orange", "IPA mode", "config ipa" and "set language ipa" switch to it (the
+word language stays); "blue" or "set language english" go back to write
+mode. In IPA mode the control channel stays on words: VAD sends each
+utterance to the default server and the IPA one at the same time. Mode
+words, colour words, commands ("over", "scratch that") and "set language"
+are matched on the words; only when the words are not a command is the IPA
+typed. A command at the end of a sentence ("... over") does not apply in IPA
+mode: the whole utterance is typed. The words also gate speech: when the
+word server hears nothing, nothing is typed. The live ghost preview (and
+`live_decoding = "continuous"` streaming) comes from the IPA server,
+unfiltered. `sleep_on_language` does not apply in IPA mode (IPA is for any
+language), and a shell prompt's bash grammar gives way to it.
 
 ### Subtitles (VAD)
 
@@ -495,7 +558,7 @@ and `subtitle_modes` picks the modes that are captioned (default all of
 the line shows while the current mode is captioned. Standby captions finals
 only.
 
-### Decisions (VAD, decision mode: red)
+### Decisions (VAD, decision mode: purple)
 
 An agent can ask a question with a few discrete options out loud:
 
@@ -504,10 +567,10 @@ ears decide "Merge the pull request?" "Merge now" "Wait for review" "Close it" \
     [--other] [--timeout 30] [--index]
 ```
 
-The ears light turns red and the question and numbered options float above
+The ears light turns purple and the question and numbered options float above
 it. Read one out, say its number ("two", "the second one"), enough of its
 start, or "cancel". While a decision is open every utterance answers it, in
-any mode, and nothing is typed. It is heard by its words and, when they are
+any mode but mute, and nothing is typed. It is heard by its words and, when they are
 unclear or ASR is down, by embeddinggemma2 (the audio against each option's
 text). `--other` leaves room for an answer of your own: anything of two words
 or more that is not an option is returned as said. `--timeout` makes it a
@@ -875,7 +938,7 @@ waits for it; one that cannot be started is logged and skipped. "Literal hey
 friend" types the words, and a key command with the same phrase wins. Run
 commands are off in bash mode.
 
-#### Standby
+#### Standby (idle mode, white)
 
 Saying a `standby` phrase on its own ("Ears VAD.") puts VAD in standby: it
 keeps listening but types nothing, runs no other command (run commands
@@ -958,6 +1021,9 @@ ears server [URL]      Show or set whisper server URL
 ears mic-check         Measure microphone quality (see above)
 ears health            Is VAD working: process, snapshot, mic, server (exit 0-4)
 ears focus-target      Dictate into the keyboard focus or under the mouse
+ears colour COLOUR     Switch the VAD mode (white blue orange yellow green red pink)
+ears mute [on|off]     Mute (red), or back to write mode
+ears language [CODE]   Show or choose the dictation language
 ears prompt            Prompt marker while recording / VAD (see below)
 ears help              Show help
 ```

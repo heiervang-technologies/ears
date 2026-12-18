@@ -27,15 +27,17 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Mode {
-    /// Orange, passive mode: only the wake phrase acts.
-    #[serde(alias = "passive")]
+    /// White, idle mode: nothing is typed; mode words and the wake phrase
+    /// act. (Mute, red, is never captioned.)
+    #[serde(alias = "passive", alias = "idle")]
     Standby,
-    /// Cyan, yellow, pale blue: write mode (dictation), wherever the words go.
+    /// Blue, orange (IPA), green, pale blue: write mode (dictation),
+    /// wherever the words go.
     #[serde(alias = "write")]
     Dictation,
-    /// Violet: command mode.
+    /// Yellow: command mode.
     Command,
-    /// Red, decision mode: a decision is open (`ears decide`).
+    /// Purple, decision mode: a decision is open (`ears decide`).
     #[serde(alias = "decision", alias = "reply")]
     Decide,
 }

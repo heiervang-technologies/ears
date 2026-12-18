@@ -4,60 +4,90 @@
 //!
 //! | said                                   | name          | mode                                        |
 //! |----------------------------------------|---------------|---------------------------------------------|
-//! | orange, passive (mode)                 | passive mode  | standby: only the wake phrase is acted on   |
+//! | white, idle (mode), passive (mode), standby (mode) | idle mode | idle: listening and captioned, nothing typed; mode words and the wake phrase act |
 //! | blue, cyan, write mode, typing (mode), type mode | write mode | dictation: typed where the cursor is |
-//! | yellow                                 | stick mode    | the talking stick: typing off, stick listens |
-//! | purple, violet                         | command mode  | command mode: routed to actions by embedding |
+//! | orange, ipa mode (also "config ipa", "set language ipa") | ipa mode | IPA: typed as phones by the `ipa` language server; commands still heard as words |
+//! | yellow                                 | command mode  | command mode: routed to actions by embedding |
+//! | green                                  | stick mode    | the talking stick: typing off, stick listens (green is also a call) |
+//! | red, mute mode, mute ears, ears mute   | mute mode     | mute: nothing typed, transcribed for anyone or captioned; only the wake phrase and colour words act |
 //! | pink, magenta, vision, look            | vision mode   | vision mode: what is said is found on screen (`ears look`) |
 //! | dev (mode), developer mode, bug report, feature request | dev mode | green and purple: a letter to the ears repo, filed as an issue (`ears-dev`) |
-//! | (agents only: talking-stick grab)      | call mode     | green: an agent is calling                  |
-//! | (agents only: `ears decide`)           | decision mode | red: a decision (reply) is open             |
+//! | (agents only: `ears decide`)           | decision mode | purple: a decision (reply) is open          |
 //!
 //! "stick mode" is not parsed either: configs already have it as a run
 //! command (`haios-voice-route stick`), which a name here would shadow.
 //! "command mode" is not parsed here: it is [`crate::command_mode::ENTER_PHRASES`],
-//! which toggles command mode. Green and red are opened by agents, so they
-//! have names ([`CALL_MODE`], [`DECISION_MODE`]) but no words that switch.
+//! which toggles command mode. Purple is opened by agents, so it has a name
+//! ([`DECISION_MODE`]) but no words that switch. "mute" alone stays a word:
+//! configs have it as a command-mode action (the sound).
 //!
-//! Blue and yellow go through `haios-voice-route cursor|stick`, which owns
+//! After `vad.idle_after_s` without speech every mode but mute and an open
+//! decision fades to white.
+//!
+//! Blue and green go through `haios-voice-route cursor|stick`, which owns
 //! the talking stick listener it starts, so blue always stops it again.
 
-/// Green's name: an agent rings (talking-stick grab, clanker calling).
+/// Green's name when an agent rings (talking-stick grab, clanker calling).
 pub const CALL_MODE: &str = "call mode";
-/// Red's name: an open `ears decide` (also said "reply mode").
+/// Purple's name: an open `ears decide` (also said "reply mode").
 pub const DECISION_MODE: &str = "decision mode";
 
 /// A mode, by the colour the LED shows for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Colour {
-    Orange,
+    /// Idle (standby).
+    White,
+    /// Write mode.
     Blue,
+    /// IPA mode.
+    Orange,
+    /// Command mode.
     Yellow,
-    Purple,
+    /// The talking stick.
+    Green,
+    /// Mute.
+    Red,
+    /// Vision mode.
     Pink,
     /// Dev mode: green and purple on the LED.
     Dev,
 }
 
 impl Colour {
+    pub const ALL: [Colour; 8] = [
+        Colour::White,
+        Colour::Blue,
+        Colour::Orange,
+        Colour::Yellow,
+        Colour::Green,
+        Colour::Red,
+        Colour::Pink,
+        Colour::Dev,
+    ];
+
     /// The colour word or mode name in `heard`, said on its own (a colour
     /// may have " mode" after it).
     pub fn parse(heard: &str) -> Option<Self> {
         let said = crate::commands::normalize(heard);
         // Names, whole: "type" alone stays a word, "type mode" switches.
         match said.as_str() {
-            "passive" | "passive mode" => return Some(Self::Orange),
+            "passive" | "passive mode" | "idle" | "idle mode" | "standby" | "standby mode"
+            | "stand by" | "stand by mode" => return Some(Self::White),
             "write mode" | "type mode" | "typing" | "typing mode" => return Some(Self::Blue),
+            "ipa mode" | "i p a mode" | "phonetic mode" => return Some(Self::Orange),
+            "mute mode" | "mute ears" | "ears mute" => return Some(Self::Red),
             "developer mode" | "development mode" | "bug report" | "report a bug"
             | "feature request" | "request a feature" => return Some(Self::Dev),
             _ => {}
         }
         let word = said.strip_suffix(" mode").unwrap_or(&said);
         match word {
-            "orange" => Some(Self::Orange),
+            "white" => Some(Self::White),
             "blue" | "cyan" => Some(Self::Blue),
+            "orange" => Some(Self::Orange),
             "yellow" => Some(Self::Yellow),
-            "purple" | "violet" => Some(Self::Purple),
+            "green" => Some(Self::Green),
+            "red" => Some(Self::Red),
             "pink" | "magenta" | "vision" | "look" => Some(Self::Pink),
             "dev" => Some(Self::Dev),
             _ => None,
@@ -66,10 +96,12 @@ impl Colour {
 
     pub fn name(self) -> &'static str {
         match self {
-            Self::Orange => "orange",
+            Self::White => "white",
             Self::Blue => "blue",
+            Self::Orange => "orange",
             Self::Yellow => "yellow",
-            Self::Purple => "purple",
+            Self::Green => "green",
+            Self::Red => "red",
             Self::Pink => "pink",
             Self::Dev => "dev",
         }
@@ -79,23 +111,27 @@ impl Colour {
     /// (the colour) stays what logs, journals and IPC carry.
     pub fn label(self) -> &'static str {
         match self {
-            Self::Orange => "passive mode",
+            Self::White => "idle mode",
             Self::Blue => "write mode",
-            Self::Yellow => "stick mode",
-            Self::Purple => "command mode",
+            Self::Orange => "ipa mode",
+            Self::Yellow => "command mode",
+            Self::Green => "stick mode",
+            Self::Red => "mute mode",
             Self::Pink => "vision mode",
             Self::Dev => "dev mode",
         }
     }
 
     /// A colour or a mode name, as `ears colour` takes it: "write", "write
-    /// mode", "passive", "blue"... ("command" too, for purple).
+    /// mode", "idle", "blue", "mute", "ipa"... ("command" too, for yellow).
     pub fn from_cli(arg: &str) -> Option<Self> {
         let said = crate::commands::normalize(arg);
         match said.as_str() {
-            "command" | "command mode" => Some(Self::Purple),
+            "command" | "command mode" => Some(Self::Yellow),
             "write" => Some(Self::Blue),
-            "stick" | "stick mode" => Some(Self::Yellow),
+            "stick" | "stick mode" => Some(Self::Green),
+            "mute" => Some(Self::Red),
+            "ipa" => Some(Self::Orange),
             _ => Self::parse(&said),
         }
     }
@@ -121,14 +157,19 @@ mod tests {
 
     #[test]
     fn colour_words_alone() {
-        assert_eq!(Colour::parse("Orange."), Some(Colour::Orange));
+        assert_eq!(Colour::parse("White."), Some(Colour::White));
         assert_eq!(Colour::parse("cyan"), Some(Colour::Blue));
+        assert_eq!(Colour::parse("Orange."), Some(Colour::Orange));
         assert_eq!(Colour::parse("Yellow mode"), Some(Colour::Yellow));
-        assert_eq!(Colour::parse("violet!"), Some(Colour::Purple));
+        assert_eq!(Colour::parse("green"), Some(Colour::Green));
+        assert_eq!(Colour::parse("Red!"), Some(Colour::Red));
         assert_eq!(Colour::parse("Pink."), Some(Colour::Pink));
         assert_eq!(Colour::parse("vision mode"), Some(Colour::Pink));
         assert_eq!(Colour::parse("a blue car"), None);
         assert_eq!(Colour::parse("blue blue"), None);
+        // Purple is an agent's decision: no word opens it.
+        assert_eq!(Colour::parse("purple"), None);
+        assert_eq!(Colour::parse("violet"), None);
     }
 
     #[test]
@@ -136,12 +177,22 @@ mod tests {
         for said in ["write mode", "Type mode", "typing", "Typing mode."] {
             assert_eq!(Colour::parse(said), Some(Colour::Blue), "{said}");
         }
-        for said in ["Passive.", "passive mode"] {
+        for said in [
+            "Passive.",
+            "passive mode",
+            "idle",
+            "Idle mode.",
+            "standby",
+            "stand by",
+        ] {
+            assert_eq!(Colour::parse(said), Some(Colour::White), "{said}");
+        }
+        for said in ["IPA mode", "I.P.A. mode", "orange mode"] {
             assert_eq!(Colour::parse(said), Some(Colour::Orange), "{said}");
         }
-        // Colours keep working.
-        assert_eq!(Colour::parse("blue"), Some(Colour::Blue));
-        assert_eq!(Colour::parse("orange mode"), Some(Colour::Orange));
+        for said in ["mute mode", "Mute ears.", "ears mute"] {
+            assert_eq!(Colour::parse(said), Some(Colour::Red), "{said}");
+        }
     }
 
     #[test]
@@ -161,6 +212,10 @@ mod tests {
             "call mode",
             "decision mode",
             "reply mode",
+            // A command-mode action (the sound) in the live config.
+            "mute",
+            "ipa",
+            "the red car",
         ] {
             assert_eq!(Colour::parse(said), None, "{said}");
         }
@@ -188,21 +243,18 @@ mod tests {
 
     #[test]
     fn labels_parse_back() {
-        for colour in [
-            Colour::Orange,
-            Colour::Blue,
-            Colour::Yellow,
-            Colour::Purple,
-            Colour::Pink,
-            Colour::Dev,
-        ] {
+        for colour in Colour::ALL {
             assert_eq!(Colour::from_cli(colour.label()), Some(colour));
             assert_eq!(Colour::from_cli(colour.name()), Some(colour));
+            assert_eq!(Colour::parse(colour.name()), Some(colour), "IPC");
         }
         assert_eq!(Colour::from_cli("write"), Some(Colour::Blue));
-        assert_eq!(Colour::from_cli("passive"), Some(Colour::Orange));
-        assert_eq!(Colour::from_cli("command"), Some(Colour::Purple));
-        assert_eq!(Colour::from_cli("stick"), Some(Colour::Yellow));
+        assert_eq!(Colour::from_cli("passive"), Some(Colour::White));
+        assert_eq!(Colour::from_cli("idle"), Some(Colour::White));
+        assert_eq!(Colour::from_cli("command"), Some(Colour::Yellow));
+        assert_eq!(Colour::from_cli("stick"), Some(Colour::Green));
+        assert_eq!(Colour::from_cli("mute"), Some(Colour::Red));
+        assert_eq!(Colour::from_cli("ipa"), Some(Colour::Orange));
         assert_eq!(Colour::from_cli("call mode"), None);
     }
 

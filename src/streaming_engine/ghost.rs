@@ -732,7 +732,10 @@ impl StreamingEngine {
         let filters = self.text_filters.clone();
         let language = self.language.clone();
         let bash = self.guided_grammar.is_some();
-        let commands = (!bash).then(|| self.commands.clone());
+        // A raw language's partials (IPA) are shown as they come: no word
+        // filters, no command words, no ending read from them.
+        let raw_language = self.raw_client.is_some() && !bash;
+        let commands = (!bash && !raw_language).then(|| self.commands.clone());
         let speaking = self.vad_detector.is_speaking();
         let probable = self.vad_detector.is_probably_speaking();
         let standby = self.mode.is_standby();
@@ -822,6 +825,8 @@ impl StreamingEngine {
             let raw = text.clone();
             let (text, frozen_bytes) = if bash {
                 crate::bash::clean_frozen(&text, frozen_bytes)
+            } else if raw_language {
+                (text, frozen_bytes)
             } else {
                 crate::freeze::filtered(&text, frozen_bytes, &filters, language.as_deref())
             };
@@ -847,7 +852,7 @@ impl StreamingEngine {
             };
             let parsed = commands.as_ref().and_then(|c| c.parse(&text));
             // Only the stream pushes every change soon enough to trust.
-            if streamed && !bash {
+            if streamed && !bash && !raw_language {
                 let whole = exact
                     .as_ref()
                     .is_some_and(|p| p.is_complete(if exact_on_raw { &raw } else { &text }));
@@ -990,8 +995,11 @@ impl StreamingEngine {
         ghost.last_partial_at = Some(Instant::now());
         let utterance = ghost.utterance;
         let tx = ghost.partial_tx.clone();
-        let client = self.whisper_client.clone();
         let grammar = self.guided_grammar.clone();
+        let client = match (&self.raw_client, &grammar) {
+            (Some(raw), None) => raw.clone(),
+            _ => self.whisper_client.clone(),
+        };
         tokio::spawn(async move {
             let result = client
                 .transcribe_preview(&path, grammar.as_deref(), GHOST_PARTIAL_DEADLINE)

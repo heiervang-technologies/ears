@@ -8,17 +8,19 @@ ones still forming fainter, a recognised command radiant.
 | colour | means |
 |---|---|
 | dim grey | VAD is off, nothing is recorded |
-| cyan | listening: what you say is typed where the cursor is |
+| cyan | write mode: what you say is typed where the cursor is |
+| orange | IPA mode: what you say is typed as IPA phones |
 | pale blue | listening, typing off, nothing takes the words |
-| orange | standby: only the wake phrase is acted on |
-| violet | command mode: speech goes to actions, nothing is typed |
-| dim violet, pulsing | command mode while its embeddings load: only exact action names fire yet |
-| red, steady | `ears decide` has a question open (it floats above the line) |
+| white | idle: listening and captioned, nothing typed; mode words and the wake phrase act |
+| red, steady | mute: nothing is heard but the wake phrase and colour words |
+| yellow | command mode: speech goes to actions, nothing is typed |
+| dim yellow, pulsing | command mode while its embeddings load: only exact action names fire yet |
+| purple | `ears decide` has a question open (it floats above the line) |
 | pink | vision mode (`ears look`) |
 | red, breathing | a fault: the mic delivers nothing, or the ASR server is down |
 | normal colour, reddish rim | a warning: the configured mic is missing and ears captures from a fallback one, the ASR is slow or degraded, or the mic is silent |
 
-Yellow (the talking stick), green (an answered agent call) and the
+Green (the talking stick, or an answered agent call) and the
 push-to-talk colour come from HAIos tools. Without them those states
 never show.
 

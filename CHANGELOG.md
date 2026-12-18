@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- New VAD colours: white idle (was orange standby), orange IPA mode
+  (`language_servers.ipa` typed, commands still heard as words), yellow
+  command mode (was purple), green talking stick (was yellow), red mute
+  (nothing heard but the wake phrase and colour words; `ears mute`), purple
+  decisions (was red). Every mode but mute and an open decision fades to
+  white after `vad.idle_after_s` (default 120) without speech. `mode.json`
+  gains `ipa` and `mute`; `ears feed` the state `mute` and the route `ipa`.
+- `ears language` and "set language ..." by voice: the dictation language,
+  persisted, winning over the keyboard layout; `raw_text` language servers.
 - `ears feed`: what ears is doing as JSON lines for displays, in
   foregrounder's feed contract version 1 (ears RFC 0005): mode, route, mic
   level, faults, subtitles, decisions, chant. It sends no colours and never

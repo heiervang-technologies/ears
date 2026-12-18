@@ -257,9 +257,9 @@ def main() -> int:
         names.add(a["name"])
         taken.update(norm(t) for t in a.get("text", []))
     # the built-ins (ears command_mode.rs)
-    taken.update(["command", "command mode", "exit command mode", "orange", "blue", "yellow", "cyan",
-                  "wrong", "not that one"])
-    names.update(["leave", "orange", "blue", "yellow", "none", "wrong"])
+    taken.update(["command", "command mode", "exit command mode", "white", "idle", "orange", "ipa mode",
+                  "blue", "green", "red", "mute mode", "cyan", "wrong", "not that one"])
+    names.update(["leave", "white", "ipa", "red", "blue", "green", "none", "wrong"])
 
     def claim(phrases: list[str]) -> list[str]:
         kept = []

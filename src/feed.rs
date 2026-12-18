@@ -4,8 +4,9 @@
 //! version 1 (foregrounder's `docs/FEED.md`). Every line carries `v`,
 //! `source` (`ears`), `modality` (`speech`) and `kind`:
 //!
-//! - `state`: `state` (`off`, `standby`, `listening`), `route` (`cursor`,
-//!   `none`, `embed` for command mode, `vision`, `decide`), `level` 0..1,
+//! - `state`: `state` (`off`, `standby` for idle, `mute`, `listening`),
+//!   `route` (`cursor`, `ipa` for IPA mode, `none`, `embed` for command
+//!   mode, `vision`, `decide`), `level` 0..1,
 //!   `fault` (`stale`, `mic`, `asr`) and `warn` (`mic-fallback`,
 //!   `asr-degraded`, `mic-silent`), `loading` (command mode's embeddings),
 //!   `cc` (subtitles show in this mode)
@@ -156,7 +157,7 @@ pub fn diagnose(h: Option<&Value>, now_ms: u64) -> (Option<&'static str>, Option
 /// Whether subtitles show in this mode: the marker ears keeps while they
 /// are on lists the modes they show in (`subtitle_modes`).
 fn captioned(dir: &Path, state: &str, route: &str) -> bool {
-    if state == "off" {
+    if state == "off" || state == "mute" {
         return false;
     }
     let Ok(text) = std::fs::read_to_string(dir.join(crate::subtitles::MARKER)) else {
@@ -193,6 +194,8 @@ pub fn look(
     let marker = |name: &str| dir.join(name).exists();
     let state = if !vad_alive {
         "off"
+    } else if mode.as_deref() == Some("mute") {
+        "mute"
     } else if mode.as_deref() == Some("standby") || marker(crate::prompt::STANDBY_MARKER) {
         "standby"
     } else {
@@ -208,6 +211,8 @@ pub fn look(
         "decide"
     } else if command {
         "embed"
+    } else if typing_on && mode.as_deref() == Some("ipa") {
+        "ipa"
     } else if typing_on {
         "cursor"
     } else {
@@ -442,6 +447,12 @@ mod tests {
         assert_eq!(at(false).route, "none");
         std::fs::write(d.join(crate::vad_mode::FILE), r#"{"mode":"standby"}"#).unwrap();
         assert_eq!(at(true).state, "standby");
+        std::fs::write(d.join(crate::vad_mode::FILE), r#"{"mode":"mute"}"#).unwrap();
+        assert_eq!(at(true).state, "mute");
+        std::fs::write(d.join(crate::vad_mode::FILE), r#"{"mode":"ipa"}"#).unwrap();
+        assert_eq!(at(true).state, "listening");
+        assert_eq!(at(true).route, "ipa");
+        assert_eq!(at(false).route, "none");
         std::fs::write(d.join(crate::vad_mode::FILE), r#"{"mode":"command"}"#).unwrap();
         assert_eq!(at(true).route, "embed");
         assert!(!at(true).loading);

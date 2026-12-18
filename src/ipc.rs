@@ -150,7 +150,7 @@ pub enum EarsCommand {
     /// does; `None` toggles.
     CommandMode { on: Option<bool> },
     /// Switch to a colour mode (`colour-<name>`), as saying the colour does;
-    /// `colour-toggle` (`None`) goes between orange and blue.
+    /// `colour-toggle` (`None`) goes between white (idle) and blue.
     Colour {
         colour: Option<crate::colour_mode::Colour>,
     },
