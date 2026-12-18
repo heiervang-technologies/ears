@@ -67,9 +67,9 @@ Non-goals:
 
 | mode | today | light | what speech does |
 |---|---|---|---|
-| idle | standby (`vad.standby`) | orange | only the wake phrase is acted on |
+| idle | standby (`vad.standby`) | white (orange before ears#328) | only mode words and the wake phrase act |
 | write | dictation | cyan | typed where the cursor is, ghost text while forming |
-| command | command (`vad.command`) | violet | routed to actions, nothing typed |
+| command | command (`vad.command`) | yellow (violet before ears#328) | routed to actions, nothing typed |
 | character | new | new colour, proposed amber-white | resolved one character or key at a time, typed exactly |
 
 VAD off (dim grey) stays a state, not a mode. Vision, chant and decide stay

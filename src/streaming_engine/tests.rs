@@ -2188,7 +2188,7 @@ async fn after_steps(steps: &[ModeStep]) -> (Vec<&'static str>, Vec<String>) {
     (markers_in(dir.path()), switches(&events))
 }
 
-/// Blue and yellow are left out: they start `haios-voice-route` (or this
+/// Blue and green are left out: they start `haios-voice-route` (or this
 /// test binary as `ears typing`), which must not run from a test.
 fn mode_table() -> Vec<(Vec<ModeStep>, Vec<&'static str>, Vec<&'static str>)> {
     use crate::colour_mode::Colour::*;
@@ -2231,43 +2231,43 @@ fn mode_table() -> Vec<(Vec<ModeStep>, Vec<&'static str>, Vec<&'static str>)> {
         ),
         (vec![Command(Some(false))], vec![], vec![]),
         (
-            vec![Colour(Some(Purple))],
+            vec![Colour(Some(Yellow))],
             vec!["vad.command"],
             vec!["command-mode"],
         ),
         (
-            vec![Colour(Some(Purple)), Colour(Some(Purple))],
+            vec![Colour(Some(Yellow)), Colour(Some(Yellow))],
             vec!["vad.command"],
             vec!["command-mode"],
         ),
         (
-            vec![Colour(Some(Purple)), Colour(Some(Orange))],
+            vec![Colour(Some(Yellow)), Colour(Some(White))],
             vec!["vad.standby"],
             vec!["command-mode", "dictation-mode", "standby"],
         ),
         (
-            vec![Colour(Some(Orange)), Colour(Some(Purple))],
+            vec![Colour(Some(White)), Colour(Some(Yellow))],
             vec!["vad.command"],
             vec!["standby", "resume", "command-mode"],
         ),
         (vec![Colour(Some(Pink))], vec!["vad.vision"], vec![]),
         (
-            vec![Colour(Some(Pink)), Colour(Some(Purple))],
+            vec![Colour(Some(Pink)), Colour(Some(Yellow))],
             vec!["vad.command"],
             vec!["command-mode"],
         ),
         (
-            vec![Colour(Some(Purple)), Colour(Some(Pink))],
+            vec![Colour(Some(Yellow)), Colour(Some(Pink))],
             vec!["vad.vision"],
             vec!["command-mode", "dictation-mode"],
         ),
         (
-            vec![Colour(Some(Pink)), Colour(Some(Orange))],
+            vec![Colour(Some(Pink)), Colour(Some(White))],
             vec!["vad.standby"],
             vec!["standby"],
         ),
         (
-            vec![Colour(Some(Orange)), Colour(Some(Pink))],
+            vec![Colour(Some(White)), Colour(Some(Pink))],
             vec!["vad.vision"],
             vec!["standby", "resume"],
         ),
@@ -2296,7 +2296,7 @@ fn mode_table() -> Vec<(Vec<ModeStep>, Vec<&'static str>, Vec<&'static str>)> {
         // left both markers (orange light, yet actions fired) and is now
         // woken first, as saying "command" is; standing by in vision mode
         // left both (pink light while standing by, back to vision on
-        // waking) and now leaves vision mode, as "orange" does.
+        // waking) and now leaves vision mode, as "white" does.
         (
             vec![Wake(Off), Command(Some(true))],
             vec!["vad.command"],
@@ -2312,6 +2312,42 @@ fn mode_table() -> Vec<(Vec<ModeStep>, Vec<&'static str>, Vec<&'static str>)> {
             vec![],
             vec!["standby", "resume"],
         ),
+        // Red: mute, left by the wake phrase or a colour word; "ears off"
+        // keeps it muted.
+        (vec![Colour(Some(Red))], vec![], vec!["mute"]),
+        (vec![Colour(Some(Red)), Wake(Off)], vec![], vec!["mute"]),
+        (
+            vec![Colour(Some(Red)), Wake(On)],
+            vec![],
+            vec!["mute", "resume"],
+        ),
+        (
+            vec![Colour(Some(Red)), Colour(Some(White))],
+            vec!["vad.standby"],
+            vec!["mute", "standby"],
+        ),
+        (
+            vec![Colour(Some(Red)), Colour(Some(Yellow))],
+            vec!["vad.command"],
+            vec!["mute", "resume", "command-mode"],
+        ),
+        (
+            vec![Colour(Some(Yellow)), Colour(Some(Red))],
+            vec![],
+            vec!["command-mode", "dictation-mode", "mute"],
+        ),
+        (
+            vec![Wake(Off), Colour(Some(Red))],
+            vec![],
+            vec!["standby", "mute"],
+        ),
+        (
+            vec![Colour(Some(Red)), Colour(None)],
+            vec![],
+            vec!["mute", "resume", "colour-blue"],
+        ),
+        // Orange without an IPA server: nothing changes.
+        (vec![Colour(Some(Orange))], vec![], vec![]),
     ]
 }
 
@@ -3146,7 +3182,7 @@ async fn test_leaving_command_mode_ends_a_chant() {
             matches!(out, Out::Toggle),
             "{out:?}"
         );
-        engine.request_colour(Some(Colour::Orange)).await;
+        engine.request_colour(Some(Colour::White)).await;
         engine.request_wake(crate::wake::Wake::On);
     }
 }
@@ -3195,7 +3231,8 @@ fn test_a_correction_reaches_back_as_far_as_it_says() {
 }
 
 /// An engine whose default (word) server and raw IPA server are mocks, with
-/// the language chosen in a state file under the returned dir.
+/// the language chosen in a state file under the returned dir, wired for
+/// modes as `ears vad` wires it.
 async fn ipa_engine(
     words: &str,
     phones: &str,
@@ -3217,7 +3254,6 @@ async fn ipa_engine(
         .respond_with(transcription(phones))
         .mount(&ipa_server)
         .await;
-    let dir = tempfile::tempdir().unwrap();
     let mut config = crate::config::Config::new().unwrap();
     config.whisper_server = url::Url::parse(&word_server.uri()).unwrap();
     config.language_servers.insert(
@@ -3229,9 +3265,9 @@ async fn ipa_engine(
             names: Vec::new(),
         },
     );
+    let (mut engine, rx, dir) = mode_engine(&word_server.uri());
     let state = dir.path().join("language");
     std::fs::write(&state, chosen).unwrap();
-    let (mut engine, rx) = seq_engine_at(&word_server.uri(), dir.path().to_path_buf());
     // Never drive the real keyboard from a test.
     engine.typing_mode = TypingMode::None;
     engine.set_commands(crate::commands::VoiceCommands {
@@ -3239,6 +3275,11 @@ async fn ipa_engine(
         enter: vec!["over".into()],
         ..Default::default()
     });
+    engine.set_wake(Box::new(crate::wake::PhraseWake::new(
+        &[],
+        &["ears on".into()],
+        &["ears off".into()],
+    )));
     engine.set_language_router(
         crate::language::Router::new(&config, Some("en".into())),
         Some(state),
@@ -3247,11 +3288,33 @@ async fn ipa_engine(
     (engine, rx, (word_server, ipa_server), dir)
 }
 
-#[tokio::test]
-async fn test_ipa_dictation_types_the_raw_text_not_the_words() {
-    let (mut engine, mut rx, _servers, _dir) =
-        ipa_engine("Mister quill.", "m ɪ s t ə˞ k w ɪ l", "ipa").await;
+async fn orange(
+    words: &str,
+    phones: &str,
+) -> (
+    StreamingEngine,
+    mpsc::UnboundedReceiver<StreamingEvent>,
+    (wiremock::MockServer, wiremock::MockServer),
+    tempfile::TempDir,
+) {
+    let (mut engine, mut rx, servers, dir) = ipa_engine(words, phones, "auto").await;
+    engine
+        .request_colour(Some(crate::colour_mode::Colour::Orange))
+        .await;
+    assert_eq!(engine.mode(), crate::vad_mode::ModeKind::Ipa);
     assert!(engine.raw_client.is_some());
+    assert_eq!(
+        crate::vad_mode::read(dir.path()),
+        Some(crate::vad_mode::ModeKind::Ipa),
+        "the LED reads orange from mode.json"
+    );
+    drain(&mut rx);
+    (engine, rx, servers, dir)
+}
+
+#[tokio::test]
+async fn test_orange_types_the_raw_text_not_the_words() {
+    let (mut engine, mut rx, _servers, _dir) = orange("Mister quill.", "m ɪ s t ə˞ k w ɪ l").await;
     let events = run_one(&mut engine, &mut rx).await;
     assert_eq!(engine.accumulated_text.trim(), "m ɪ s t ə˞ k w ɪ l");
     assert!(
@@ -3263,8 +3326,8 @@ async fn test_ipa_dictation_types_the_raw_text_not_the_words() {
 }
 
 #[tokio::test]
-async fn test_ipa_dictation_command_words_win_over_the_raw_text() {
-    let (mut engine, mut rx, _servers, _dir) = ipa_engine("Over.", "oʊ v ə˞", "ipa").await;
+async fn test_orange_command_words_win_over_the_raw_text() {
+    let (mut engine, mut rx, _servers, _dir) = orange("Over.", "oʊ v ə˞").await;
     let events = run_one(&mut engine, &mut rx).await;
     assert!(engine.accumulated_text.is_empty(), "a command is not typed");
     assert!(
@@ -3278,11 +3341,30 @@ async fn test_ipa_dictation_command_words_win_over_the_raw_text() {
 }
 
 #[tokio::test]
-async fn test_set_language_heard_on_the_word_server_while_in_ipa() {
+async fn test_orange_hears_yellow_as_a_word_and_enters_command_mode() {
+    let (mut engine, mut rx, _servers, _dir) = orange("Yellow.", "j ɛ l oʊ").await;
+    run_one(&mut engine, &mut rx).await;
+    assert!(engine.in_command_mode());
+    assert!(engine.raw_client.is_none(), "IPA is orange's alone");
+    assert!(engine.accumulated_text.is_empty());
+}
+
+#[tokio::test]
+async fn test_orange_hears_white_and_idles() {
+    let (mut engine, mut rx, _servers, dir) = orange("White.", "w aɪ t").await;
+    run_one(&mut engine, &mut rx).await;
+    assert!(engine.is_standby());
+    assert_eq!(markers_in(dir.path()), vec!["vad.standby"]);
+    assert!(engine.accumulated_text.is_empty());
+}
+
+#[tokio::test]
+async fn test_set_language_english_in_orange_goes_back_to_blue() {
     let (mut engine, mut rx, _servers, dir) =
-        ipa_engine("Set language English.", "s ɛ t l æ ŋ ɡ w ɪ dʒ", "ipa").await;
+        orange("Set language English.", "s ɛ t l æ ŋ ɡ w ɪ dʒ").await;
     let events = run_one(&mut engine, &mut rx).await;
     assert!(engine.accumulated_text.is_empty(), "never typed");
+    assert_eq!(engine.mode(), crate::vad_mode::ModeKind::Dictation);
     assert!(engine.raw_client.is_none(), "back to words");
     assert_eq!(engine.language.as_deref(), Some("en"));
     assert_eq!(
@@ -3299,21 +3381,25 @@ async fn test_set_language_heard_on_the_word_server_while_in_ipa() {
 }
 
 #[tokio::test]
-async fn test_set_language_in_dictation_selects_ipa_and_is_not_typed() {
-    let (mut engine, mut rx, _servers, dir) =
-        ipa_engine("Set language, I.P.A.", "s ɛ t", "auto").await;
-    assert!(engine.raw_client.is_none(), "auto: the keyboard's language");
-    let events = run_one(&mut engine, &mut rx).await;
-    assert!(engine.accumulated_text.is_empty());
-    assert!(engine.raw_client.is_some());
-    assert_eq!(
-        std::fs::read_to_string(dir.path().join("language")).unwrap(),
-        "ipa\n"
-    );
-    assert!(
-        !events.iter().any(|e| e.starts_with("SegmentCompleted")),
-        "{events:?}"
-    );
+async fn test_set_language_ipa_in_blue_is_orange_not_a_language() {
+    for said in ["Set language, I.P.A.", "IPA mode.", "Orange."] {
+        let (mut engine, mut rx, _servers, dir) = ipa_engine(said, "s ɛ t", "auto").await;
+        assert!(engine.raw_client.is_none());
+        let events = run_one(&mut engine, &mut rx).await;
+        assert!(engine.accumulated_text.is_empty(), "{said}");
+        assert_eq!(engine.mode(), crate::vad_mode::ModeKind::Ipa, "{said}");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("language")).unwrap(),
+            "auto",
+            "the word language stays: {said}"
+        );
+        assert!(
+            events.contains(&format!(
+                "VoiceCommand {{ name: \"colour-orange\", text: {said:?} }}"
+            )),
+            "{events:?}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -3333,12 +3419,171 @@ async fn test_unknown_language_is_discarded_not_typed() {
 
 #[tokio::test]
 async fn test_language_chosen_elsewhere_applies_at_the_next_utterance() {
-    let (mut engine, mut rx, _servers, dir) =
-        ipa_engine("Mister quill.", "m ɪ s t ə˞", "auto").await;
-    // `ears language ipa` from another process.
-    crate::language::save_to(&dir.path().join("language"), Some("ipa")).unwrap();
+    let (mut engine, mut rx, _servers, dir) = ipa_engine("Hei på deg.", "h æɪ", "auto").await;
+    assert_eq!(engine.language.as_deref(), Some("en"));
+    // `ears language no` from another process.
+    crate::language::save_to(&dir.path().join("language"), Some("no")).unwrap();
     run_one(&mut engine, &mut rx).await;
-    assert_eq!(engine.accumulated_text.trim(), "m ɪ s t ə˞");
+    assert_eq!(engine.language.as_deref(), Some("no"));
+    assert_eq!(engine.accumulated_text.trim(), "Hei på deg.");
+}
+
+#[tokio::test]
+async fn test_a_raw_language_left_in_the_file_is_not_a_word_language() {
+    // Written by the version where IPA was a language.
+    let (engine, _rx, _servers, _dir) = ipa_engine("x", "x", "ipa").await;
+    assert_eq!(engine.language.as_deref(), Some("en"));
+    assert_eq!(engine.mode(), crate::vad_mode::ModeKind::Dictation);
+    assert!(engine.raw_client.is_none());
+}
+
+#[tokio::test]
+async fn test_red_ignores_speech_but_honours_the_wake_phrase() {
+    let (mut engine, mut rx, _servers, dir) = ipa_engine("Over.", "", "auto").await;
+    let subtitles = dir.path().join(crate::subtitles::FILE);
+    engine.set_subtitles_dir(dir.path(), true, &crate::subtitles::Mode::ALL);
+    engine
+        .request_colour(Some(crate::colour_mode::Colour::Red))
+        .await;
+    assert_eq!(engine.mode(), crate::vad_mode::ModeKind::Mute);
+    assert_eq!(
+        crate::vad_mode::read(dir.path()),
+        Some(crate::vad_mode::ModeKind::Mute)
+    );
+    drain(&mut rx);
+    let _ = std::fs::remove_file(&subtitles);
+
+    // A command word: not acted on, published, captioned or announced.
+    let events = run_one(&mut engine, &mut rx).await;
+    assert!(events.is_empty(), "mute publishes nothing: {events:?}");
+    assert!(engine.accumulated_text.is_empty());
+    assert!(!subtitles.exists(), "mute captions nothing");
+    assert_eq!(engine.mode(), crate::vad_mode::ModeKind::Mute);
+
+    // Dictation: the same.
+    let (mut engine2, mut rx2, _s2, _d2) = ipa_engine("Hello there.", "", "auto").await;
+    engine2
+        .request_colour(Some(crate::colour_mode::Colour::Red))
+        .await;
+    drain(&mut rx2);
+    assert!(run_one(&mut engine2, &mut rx2).await.is_empty());
+    assert!(engine2.accumulated_text.is_empty());
+
+    // "ears off" keeps it muted; "ears on" unmutes into write mode.
+    let (mut engine3, mut rx3, _s3, _d3) = ipa_engine("Ears off.", "", "auto").await;
+    engine3
+        .request_colour(Some(crate::colour_mode::Colour::Red))
+        .await;
+    run_one(&mut engine3, &mut rx3).await;
+    assert_eq!(engine3.mode(), crate::vad_mode::ModeKind::Mute);
+    let (mut engine4, mut rx4, _s4, _d4) = ipa_engine("Ears on.", "", "auto").await;
+    engine4
+        .request_colour(Some(crate::colour_mode::Colour::Red))
+        .await;
+    drain(&mut rx4);
+    let events = run_one(&mut engine4, &mut rx4).await;
+    assert_eq!(engine4.mode(), crate::vad_mode::ModeKind::Dictation);
+    assert_eq!(switches(&events), vec!["resume"]);
+}
+
+#[tokio::test]
+async fn test_red_is_left_by_a_colour_word() {
+    let (mut engine, mut rx, _servers, _dir) = ipa_engine("White.", "", "auto").await;
+    engine
+        .request_colour(Some(crate::colour_mode::Colour::Red))
+        .await;
+    drain(&mut rx);
+    run_one(&mut engine, &mut rx).await;
+    assert!(engine.is_standby());
+}
+
+#[tokio::test]
+async fn test_white_hears_mode_words_but_types_nothing() {
+    let (mut engine, mut rx, _servers, _dir) = ipa_engine("Hello there.", "", "auto").await;
+    engine
+        .request_colour(Some(crate::colour_mode::Colour::White))
+        .await;
+    assert!(engine.is_standby());
+    drain(&mut rx);
+    run_one(&mut engine, &mut rx).await;
+    assert!(engine.accumulated_text.is_empty());
+
+    let (mut engine, mut rx, _servers, _dir) = ipa_engine("Yellow.", "", "auto").await;
+    engine
+        .request_colour(Some(crate::colour_mode::Colour::White))
+        .await;
+    drain(&mut rx);
+    run_one(&mut engine, &mut rx).await;
+    assert!(engine.in_command_mode(), "a colour word acts from white");
+}
+
+#[tokio::test]
+async fn test_every_mode_but_red_and_a_decision_fades_to_white() {
+    use crate::colour_mode::Colour;
+    use crate::vad_mode::ModeKind;
+    let long_ago = |engine: &mut StreamingEngine| {
+        engine.last_activity = Instant::now() - std::time::Duration::from_secs(121);
+    };
+    for colour in [Colour::Orange, Colour::Yellow] {
+        let (mut engine, mut rx, _servers, dir) = ipa_engine("x", "x", "auto").await;
+        engine.set_idle_after(Some(std::time::Duration::from_secs(120)));
+        engine.request_colour(Some(colour)).await;
+        drain(&mut rx);
+        // Not yet: activity was just now.
+        engine.fade_when_idle();
+        assert_ne!(engine.mode(), ModeKind::Standby, "{colour:?}");
+        long_ago(&mut engine);
+        engine.fade_when_idle();
+        assert_eq!(engine.mode(), ModeKind::Standby, "{colour:?}");
+        assert_eq!(markers_in(dir.path()), vec!["vad.standby"]);
+        assert_eq!(
+            switches(&drain(&mut rx)),
+            vec!["dictation-mode", "idle"]
+                .into_iter()
+                .filter(|s| colour == Colour::Yellow || *s == "idle")
+                .collect::<Vec<_>>()
+        );
+    }
+    // Write mode fades too.
+    let (mut engine, _rx, _servers, _dir) = ipa_engine("x", "x", "auto").await;
+    engine.set_idle_after(Some(std::time::Duration::from_secs(120)));
+    long_ago(&mut engine);
+    engine.fade_when_idle();
+    assert!(engine.is_standby());
+
+    // Red stays red.
+    let (mut engine, _rx, _servers, _dir) = ipa_engine("x", "x", "auto").await;
+    engine.set_idle_after(Some(std::time::Duration::from_secs(120)));
+    engine.request_colour(Some(Colour::Red)).await;
+    long_ago(&mut engine);
+    engine.fade_when_idle();
+    assert_eq!(engine.mode(), ModeKind::Mute);
+
+    // An open decision holds its mode.
+    let (mut engine, _rx, _servers, dir) = ipa_engine("x", "x", "auto").await;
+    engine.set_idle_after(Some(std::time::Duration::from_secs(120)));
+    open_decision(&mut engine, dir.path(), false);
+    long_ago(&mut engine);
+    engine.fade_when_idle();
+    assert_eq!(engine.mode(), ModeKind::Dictation);
+
+    // 0 never fades.
+    let (mut engine, _rx, _servers, _dir) = ipa_engine("x", "x", "auto").await;
+    engine.set_idle_after(Some(std::time::Duration::ZERO));
+    long_ago(&mut engine);
+    engine.fade_when_idle();
+    assert_eq!(engine.mode(), ModeKind::Dictation);
+}
+
+#[tokio::test]
+async fn test_speech_keeps_a_mode_from_fading() {
+    let (mut engine, _rx, _servers, _dir) = ipa_engine("x", "x", "auto").await;
+    engine.set_idle_after(Some(std::time::Duration::from_secs(120)));
+    engine.last_activity = Instant::now() - std::time::Duration::from_secs(500);
+    feed(&mut engine, &[0.9, 0.9, 0.9]); // speaking now
+    engine.fade_when_idle();
+    assert_eq!(engine.mode(), crate::vad_mode::ModeKind::Dictation);
+    assert!(engine.last_activity.elapsed() < std::time::Duration::from_secs(1));
 }
 
 #[test]

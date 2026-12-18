@@ -180,6 +180,10 @@ pub struct VadSettings {
     /// 50 = halve current volume; 100 = mute
     #[serde(default = "default_duck_percent")]
     pub duck_percent: u8,
+    /// Seconds without speech after which every mode but mute (red) and
+    /// an open decision fades to idle (white). 0 never fades. Default: 120.
+    #[serde(default = "default_idle_after_s")]
+    pub idle_after_s: u64,
     /// Ghost completion in VAD mode (default: false): show the transcript
     /// as inline ghost text while you speak and commit it when the utterance
     /// ends. Applies to the TUI's VAD and to `ears vad`; `ears ghost` always
@@ -259,8 +263,13 @@ impl Default for VadSettings {
             finished_silence_ms: default_finished_silence_ms(),
             exact_silence_ms: default_exact_silence_ms(),
             early_finish_ms: 0,
+            idle_after_s: default_idle_after_s(),
         }
     }
+}
+
+fn default_idle_after_s() -> u64 {
+    120
 }
 
 /// Configuration for the ears daemon
@@ -347,9 +356,10 @@ pub struct Config {
     /// them while running; see [`crate::subtitles`]). Default: false.
     #[serde(default)]
     pub subtitles: bool,
-    /// Modes subtitles show in: "standby" (orange, also "passive"),
-    /// "dictation" (cyan, yellow; also "write"), "command" (violet), "decide"
-    /// (red; also "decision" or "reply"). Default: all four.
+    /// Modes subtitles show in: "standby" (white, also "idle" or "passive"),
+    /// "dictation" (blue, orange, green; also "write"), "command" (yellow),
+    /// "decide" (purple; also "decision" or "reply"). Mute (red) is never
+    /// captioned. Default: all four.
     #[serde(default = "default_subtitle_modes")]
     pub subtitle_modes: Vec<crate::subtitles::Mode>,
     /// `ears decide --timeout`: honour an asker's timeout (a quick time

@@ -295,6 +295,7 @@ fn test_vad_settings_toml_roundtrip() {
         finished_silence_ms: 0,
         exact_silence_ms: 120,
         early_finish_ms: 350,
+        idle_after_s: 120,
     };
 
     let toml_str = toml::to_string_pretty(&settings).unwrap();

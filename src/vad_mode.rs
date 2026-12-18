@@ -2,9 +2,11 @@
 //!
 //! | mode      | said as      | LED    | an utterance is                                  |
 //! |-----------|--------------|--------|--------------------------------------------------|
-//! | dictation | write mode   | blue   | typed (yellow when typing is off, see below)     |
-//! | standby   | passive mode | orange | ignored, except wake phrases and run commands    |
-//! | command   | command mode | violet | routed to an action ([`crate::command_mode`])    |
+//! | dictation | write mode   | blue   | typed (green when typing is off for the stick)   |
+//! | ipa       | ipa mode     | orange | typed as IPA by the `ipa` language server; its words still steer |
+//! | standby   | idle mode    | white  | captioned, not typed; mode words, wake phrases and run commands act |
+//! | mute      | mute mode    | red    | ignored and kept private, except the wake phrase and colour words |
+//! | command   | command mode | yellow | routed to an action ([`crate::command_mode`])    |
 //! | vision    | vision mode  | pink   | looked for on screen (`ears look`)               |
 //!
 //! The first column is what files and logs carry; [`ModeKind::label`] is the
@@ -14,7 +16,7 @@
 //! longer stand by while still in command or vision mode. Two things stay
 //! outside it on purpose:
 //!
-//! - an open decision (red, `ears decide`): it takes every utterance in any
+//! - an open decision (purple, `ears decide`): it takes every utterance in any
 //!   mode and closes back into that mode, so it lies over the mode. Its asker
 //!   owns `decision.json`.
 //! - where dictation goes (typed, typing off for the talking stick, claimed,
@@ -44,6 +46,8 @@ pub enum ModeKind {
     Command,
     Vision,
     Dev,
+    Ipa,
+    Mute,
 }
 
 /// Command mode's state while it is on. Sub-states of command mode go here,
@@ -78,6 +82,12 @@ pub enum Mode {
     /// Utterances are a letter to the ears repo: a bug or a feature
     /// request, written live and filed as an issue (`ears-dev`).
     Dev,
+    /// Dictation typed as IPA by the raw `ipa` language server; the words
+    /// of the same utterance still decide commands and modes.
+    Ipa,
+    /// Nothing is typed, published, logged or captioned; only the wake
+    /// phrase and colour words act.
+    Mute,
 }
 
 impl Mode {
@@ -88,7 +98,22 @@ impl Mode {
             Mode::Command(_) => ModeKind::Command,
             Mode::Vision => ModeKind::Vision,
             Mode::Dev => ModeKind::Dev,
+            Mode::Ipa => ModeKind::Ipa,
+            Mode::Mute => ModeKind::Mute,
         }
+    }
+
+    /// Typed into a window: write mode or IPA mode.
+    pub fn is_dictating(&self) -> bool {
+        matches!(self, Mode::Dictation | Mode::Ipa)
+    }
+
+    pub fn is_ipa(&self) -> bool {
+        matches!(self, Mode::Ipa)
+    }
+
+    pub fn is_mute(&self) -> bool {
+        matches!(self, Mode::Mute)
     }
 
     pub fn is_standby(&self) -> bool {
@@ -169,6 +194,8 @@ impl ModeKind {
             ModeKind::Command => "command",
             ModeKind::Vision => "vision",
             ModeKind::Dev => "dev",
+            ModeKind::Ipa => "ipa",
+            ModeKind::Mute => "mute",
         }
     }
 
@@ -177,10 +204,12 @@ impl ModeKind {
     pub fn label(self) -> &'static str {
         match self {
             ModeKind::Dictation => "write mode",
-            ModeKind::Standby => "passive mode",
+            ModeKind::Standby => "idle mode",
             ModeKind::Command => "command mode",
             ModeKind::Vision => "vision mode",
             ModeKind::Dev => "dev mode",
+            ModeKind::Ipa => "ipa mode",
+            ModeKind::Mute => "mute mode",
         }
     }
 
@@ -203,9 +232,10 @@ impl ModeKind {
     /// The mode a wake phrase (or `ears standby on|off|toggle`) leads to.
     /// Standby is left for dictation; any other mode is left for standby.
     /// The mode it is already in, when it asks for that (the phrase only
-    /// repeats its tone): "ears on" in command mode stays there.
+    /// repeats its tone): "ears on" in command mode stays there. Mute
+    /// counts as standing by, except that "ears off" keeps it muted.
     pub fn after_wake(self, wake: Wake) -> ModeKind {
-        let standby = self == ModeKind::Standby;
+        let standby = matches!(self, ModeKind::Standby | ModeKind::Mute);
         match (wake.standby_after(standby), standby) {
             (true, true) | (false, false) => self,
             (true, false) => ModeKind::Standby,
@@ -213,14 +243,16 @@ impl ModeKind {
         }
     }
 
-    /// The mode a colour word leads to (blue and yellow are both dictation:
+    /// The mode a colour word leads to (blue and green are both dictation:
     /// they differ in where it goes, the output).
     pub fn of_colour(colour: crate::colour_mode::Colour) -> ModeKind {
         use crate::colour_mode::Colour;
         match colour {
-            Colour::Orange => ModeKind::Standby,
-            Colour::Blue | Colour::Yellow => ModeKind::Dictation,
-            Colour::Purple => ModeKind::Command,
+            Colour::White => ModeKind::Standby,
+            Colour::Blue | Colour::Green => ModeKind::Dictation,
+            Colour::Orange => ModeKind::Ipa,
+            Colour::Yellow => ModeKind::Command,
+            Colour::Red => ModeKind::Mute,
             Colour::Pink => ModeKind::Vision,
             Colour::Dev => ModeKind::Dev,
         }
@@ -311,7 +343,7 @@ mod tests {
     use crate::colour_mode::Colour;
     use ModeKind::*;
 
-    const KINDS: [ModeKind; 5] = [Dictation, Standby, Command, Vision, Dev];
+    const KINDS: [ModeKind; 7] = [Dictation, Standby, Command, Vision, Dev, Ipa, Mute];
 
     #[test]
     fn wake_transitions() {
@@ -332,6 +364,11 @@ mod tests {
             (Dev, Wake::Off, Standby),
             (Dev, Wake::On, Dev),
             (Dev, Wake::Toggle, Standby),
+            (Ipa, Wake::Off, Standby),
+            (Ipa, Wake::On, Ipa),
+            (Mute, Wake::On, Dictation),
+            (Mute, Wake::Toggle, Dictation),
+            (Mute, Wake::Off, Mute),
         ];
         for (from, wake, to) in table {
             assert_eq!(from.after_wake(wake), to, "{from:?} + {wake:?}");
@@ -341,10 +378,12 @@ mod tests {
     #[test]
     fn colour_transitions() {
         let table = [
-            (Colour::Orange, Standby),
+            (Colour::White, Standby),
             (Colour::Blue, Dictation),
-            (Colour::Yellow, Dictation),
-            (Colour::Purple, Command),
+            (Colour::Orange, Ipa),
+            (Colour::Yellow, Command),
+            (Colour::Green, Dictation),
+            (Colour::Red, Mute),
             (Colour::Pink, Vision),
             (Colour::Dev, Dev),
         ];

@@ -44,11 +44,12 @@ off (`auto_correction`, `filter_silence_artifacts`, and `lowercase`,
 `remove_punctuation`, `strict_alphabet` under `[text_filters]`). They are built
 for words and would mangle IPA.
 
-## Switching to IPA by voice
+## IPA mode (orange) by voice
 
-Rather than a separate profile, add it as a language of the main config and
-switch to it hands-free ("set language IPA", "config ipa" in command mode,
-`ears language ipa`; "set language english" goes back):
+Rather than a separate profile, add it as the `ipa` language server of the
+main config; VAD's IPA mode (orange) types with it. Say "orange", "IPA
+mode", "config ipa" or "set language IPA" (or `ears colour orange`);
+"blue" or "set language english" goes back:
 
 ```toml
 [language_servers.ipa]
@@ -58,7 +59,7 @@ raw_text = true
 
 `raw_text` skips every word fix for its output, and VAD keeps hearing mode
 words and commands on the default server meanwhile. See "Language switching
-and IPA" in the main README.
+and IPA mode" in the main README.
 
 ## Caveats
 

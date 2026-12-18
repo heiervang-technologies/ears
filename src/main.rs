@@ -270,8 +270,16 @@ async fn main() -> Result<()> {
                 Err(_) => anyhow::bail!("VAD is not running"),
             }
         }
+        Some(Commands::Mute { action }) => {
+            let colour = if action == "off" { "blue" } else { "red" };
+            match ears::ipc::send_command(&format!("colour-{colour}")).await {
+                Ok(resp) if resp.starts_with("colour:") => {}
+                Ok(resp) => anyhow::bail!("Running ears cannot switch colour: {resp}"),
+                Err(_) => anyhow::bail!("VAD is not running"),
+            }
+        }
         Some(Commands::Language { language }) => {
-            handle_language(&config, language.as_deref())?;
+            handle_language(&config, language.as_deref()).await?;
         }
         Some(Commands::Teach { action }) => {
             handle_teach(&config, action.as_deref())?;
@@ -950,7 +958,7 @@ fn mask_secret(secret: &str) -> String {
 }
 
 /// `ears language [CODE|NAME|auto]`.
-fn handle_language(config: &Config, arg: Option<&str>) -> Result<()> {
+async fn handle_language(config: &Config, arg: Option<&str>) -> Result<()> {
     if let Some(arg) = arg {
         let Some(choice) = ears::language::parse_arg(arg, config) else {
             anyhow::bail!(
@@ -958,25 +966,28 @@ fn handle_language(config: &Config, arg: Option<&str>) -> Result<()> {
                 arg
             );
         };
+        if config.is_raw_language(choice.as_deref()) {
+            // Not a language to dictate in: IPA mode (orange).
+            match ears::ipc::send_command("colour-orange").await {
+                Ok(resp) if resp.starts_with("colour:") => {
+                    println!("ipa: IPA mode (orange) asked of the running VAD");
+                    return Ok(());
+                }
+                Ok(resp) => anyhow::bail!("Running ears cannot switch to IPA mode: {resp}"),
+                Err(_) => {
+                    anyhow::bail!("VAD is not running: IPA is a mode of it (`ears colour orange`)")
+                }
+            }
+        }
         ears::language::save(choice.as_deref())?;
     }
     let chosen = ears::language::load();
-    if chosen.as_deref() == Some("ipa") && !config.language_servers.contains_key("ipa") {
-        eprintln!(
-            "Warning: no [language_servers.ipa] in the config: the default server gets \"ipa\" as its language hint"
-        );
-    }
     let effective = ears::language::effective(config);
     let (server, _) = config.resolve_server(effective.as_deref());
     println!(
-        "language:{} (in effect: {}{}, server {})",
+        "language:{} (in effect: {}, server {})",
         ears::language::label(chosen.as_deref()),
         effective.as_deref().unwrap_or("auto-detect"),
-        if config.is_raw_language(effective.as_deref()) {
-            ", raw text; modes and commands still on the word server"
-        } else {
-            ""
-        },
         server
     );
     Ok(())

@@ -56,7 +56,8 @@ MAX_BACKUPS = 30
 # ears' built-in command-mode actions: a file action of the same name would replace them
 RESERVED = {"leave", "none", "wrong", "chant", "agent", "new-command", "edit-command", "delete-command",
             "undo-command-change"}
-COLOUR_NAMES = {"orange", "blue", "yellow", "dev", "pink", "purple"}
+# the colour actions' names (and colours with no action, kept free)
+COLOUR_NAMES = {"white", "blue", "ipa", "orange", "yellow", "green", "red", "dev", "pink", "purple"}
 
 END = {"save", "save it", "save that", "done", "finish", "finished", "that's it", "thats it", "that is it",
        "submit", "send", "send it", "keep it", "store it"}

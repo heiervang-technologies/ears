@@ -113,8 +113,8 @@ pub fn for_mode(
         return None;
     }
     let phrases = match mode {
-        Mode::Dictation | Mode::Vision | Mode::Dev => return None,
-        Mode::Standby => standby_phrases(commands, command_mode),
+        Mode::Dictation | Mode::Ipa | Mode::Vision | Mode::Dev => return None,
+        Mode::Standby | Mode::Mute => standby_phrases(commands, command_mode),
         Mode::Command(state) => command_phrases(&state.mode.router.actions),
     };
     build(phrases.iter().map(String::as_str), settings.context_chars)

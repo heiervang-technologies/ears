@@ -11,12 +11,14 @@
 //! the language as its hint (the default server already supports it).
 //!
 //! A language server with `raw_text = true` (IPA from zipa-stream) does not
-//! write words, so the words that steer ears ("command", the standby
-//! phrases, "over", "set language english") would never be heard in its
-//! output. While such a language is chosen, VAD decodes every dictated
-//! utterance twice at once ([`Route`]): the default server hears the words,
-//! and those alone decide modes and commands; when they are not a command
-//! the raw server's text is typed, untouched.
+//! write words, so it is not a language to dictate in but a mode of its
+//! own: in VAD choosing it ("set language ipa", "config ipa") switches to
+//! IPA mode (orange, [`crate::vad_mode::Mode::Ipa`]), and the chosen word
+//! language stays. In IPA mode VAD decodes every utterance twice at once
+//! ([`Router::raw`]): the word server hears the words, and those alone
+//! decide modes and commands ("command", "over", "set language english");
+//! when they are not a command the raw server's text is typed, untouched.
+//! `ears language ipa` asks the running VAD for orange the same way.
 //!
 //! Spoken names: [`NAMES`] plus each language server's `names`.
 
@@ -265,9 +267,11 @@ pub fn detected(config: &Config) -> Option<String> {
     crate::desktop::KeyboardLayout::detect_language().or_else(|| config.language.clone())
 }
 
-/// The language in effect: the chosen one, else [`detected`].
+/// The language in effect: the chosen one, else [`detected`]. A raw
+/// language in the file (written before IPA became a mode) counts as none.
 pub fn effective(config: &Config) -> Option<String> {
-    pick(load(), || detected(config))
+    let chosen = load().filter(|c| !config.is_raw_language(Some(c)));
+    pick(chosen, || detected(config))
 }
 
 /// Precedence: a choice wins over what is detected.
@@ -275,20 +279,16 @@ fn pick(chosen: Choice, detected: impl FnOnce() -> Option<String>) -> Option<Str
     chosen.or_else(detected)
 }
 
-/// How one language is decoded in VAD.
+/// How the words are decoded in VAD for a chosen language.
 #[derive(Clone)]
 pub struct Route {
-    /// The language in effect (`None`: the server detects it).
+    /// The language of the words (`None`: the server detects it): for the
+    /// hint and the text filters.
     pub language: Option<String>,
-    /// The language of the words: for text filters and the word decode.
-    /// Differs from `language` only for a raw language.
-    pub word_language: Option<String>,
-    /// The word decoder: hears every utterance (modes, commands, command
-    /// mode, standby) and, unless `raw` is set, the dictation too.
+    /// The word decoder: every utterance in every mode but IPA dictation's
+    /// typed text.
     pub words: Arc<WhisperClient>,
-    /// The raw (non-word) decoder whose text is typed instead of the words.
-    pub raw: Option<Arc<WhisperClient>>,
-    /// Live preview decoding for dictation, when continuous.
+    /// Live preview decoding of the words, when continuous.
     pub continuous: Option<crate::continuous::ContinuousSpec>,
 }
 
@@ -296,10 +296,15 @@ impl std::fmt::Debug for Route {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Route")
             .field("language", &self.language)
-            .field("word_language", &self.word_language)
-            .field("raw", &self.raw.is_some())
             .finish()
     }
+}
+
+/// A raw (non-word) language's decoder and live preview.
+#[derive(Clone)]
+pub struct RawRoute {
+    pub client: Arc<WhisperClient>,
+    pub continuous: Option<crate::continuous::ContinuousSpec>,
 }
 
 /// Builds the [`Route`] for a chosen language, from the config.
@@ -331,49 +336,56 @@ impl Router {
         &self.codes
     }
 
-    /// How dictation in `chosen` is decoded.
+    /// Whether `code` is a raw (non-word) language: a mode, not a language.
+    pub fn is_raw(&self, code: &str) -> bool {
+        self.config.is_raw_language(Some(code))
+    }
+
+    /// How the words are decoded with `chosen` (a raw language counts as
+    /// nothing chosen: it is IPA mode's business).
     pub fn route(&self, chosen: Option<&str>) -> Route {
-        let language = pick(chosen.map(str::to_string), || self.detected.clone());
-        let raw = self.config.is_raw_language(language.as_deref());
-        // A raw language keeps the words on the detected language.
-        let word_language = if raw {
-            self.detected
-                .clone()
-                .filter(|l| !self.config.is_raw_language(Some(l)))
-        } else {
-            language.clone()
-        };
-        let words = Arc::new(self.config.whisper_client(word_language.as_deref()));
-        let raw_client = raw.then(|| Arc::new(self.config.whisper_client(language.as_deref())));
-        let live = if raw {
-            language.as_deref()
-        } else {
-            word_language.as_deref()
-        };
-        let continuous = (self.config.live_decoding == crate::config::LiveDecoding::Continuous)
-            .then(|| {
-                let (server, model) = self.config.resolve_server(live);
-                crate::continuous::ContinuousSpec {
-                    server_url: server.to_string(),
-                    api_key: self.config.api_key.clone(),
-                    model,
-                    language: if raw { None } else { live.map(str::to_string) },
-                    context: if raw {
-                        None
-                    } else {
-                        self.config.prompt.clone()
-                    },
-                    rollback_words: self.config.live_rollback_words,
-                    min_step_ms: self.config.min_step_ms(),
-                }
-            });
+        let chosen = chosen.filter(|c| !self.is_raw(c));
+        let language =
+            pick(chosen.map(str::to_string), || self.detected.clone()).filter(|l| !self.is_raw(l));
+        let words = Arc::new(self.config.whisper_client(language.as_deref()));
+        let continuous = self.spec(language.as_deref(), false);
         Route {
             language,
-            word_language,
             words,
-            raw: raw_client,
             continuous,
         }
+    }
+
+    /// The raw language `code`'s decoder (IPA mode), if `language_servers`
+    /// has it with `raw_text = true`.
+    pub fn raw(&self, code: &str) -> Option<RawRoute> {
+        self.is_raw(code).then(|| RawRoute {
+            client: Arc::new(self.config.whisper_client(Some(code))),
+            continuous: self.spec(Some(code), true),
+        })
+    }
+
+    fn spec(&self, language: Option<&str>, raw: bool) -> Option<crate::continuous::ContinuousSpec> {
+        (self.config.live_decoding == crate::config::LiveDecoding::Continuous).then(|| {
+            let (server, model) = self.config.resolve_server(language);
+            crate::continuous::ContinuousSpec {
+                server_url: server.to_string(),
+                api_key: self.config.api_key.clone(),
+                model,
+                language: if raw {
+                    None
+                } else {
+                    language.map(str::to_string)
+                },
+                context: if raw {
+                    None
+                } else {
+                    self.config.prompt.clone()
+                },
+                rollback_words: self.config.live_rollback_words,
+                min_step_ms: self.config.min_step_ms(),
+            }
+        })
     }
 }
 
@@ -516,31 +528,28 @@ mod tests {
     }
 
     #[test]
-    fn route_raw_language_keeps_words_on_the_default_server() {
+    fn route_raw_language_is_a_mode_not_a_word_language() {
         let r = router();
+        // IPA chosen: the words stay on the detected language.
         let route = r.route(Some("ipa"));
-        assert_eq!(route.language.as_deref(), Some("ipa"));
-        assert_eq!(route.word_language.as_deref(), Some("en"));
-        assert!(route.raw.is_some());
+        assert_eq!(route.language.as_deref(), Some("en"));
+        assert!(r.is_raw("ipa"));
+        assert!(r.raw("ipa").is_some());
+        assert!(r.raw("en").is_none());
 
         // A language without a server of its own: the default server, with
-        // the language as its hint; no raw decode.
-        let route = r.route(Some("no"));
-        assert_eq!(route.word_language.as_deref(), Some("no"));
-        assert!(route.raw.is_none());
-
+        // the language as its hint.
+        assert_eq!(r.route(Some("no")).language.as_deref(), Some("no"));
         // Nothing chosen: the detected language.
-        let route = r.route(None);
-        assert_eq!(route.language.as_deref(), Some("en"));
-        assert!(route.raw.is_none());
+        assert_eq!(r.route(None).language.as_deref(), Some("en"));
     }
 
     #[test]
-    fn route_live_preview_goes_to_the_raw_server() {
+    fn raw_live_preview_goes_to_the_raw_server() {
         let mut config = ipa_config();
         config.live_decoding = crate::config::LiveDecoding::Continuous;
         let r = Router::new(&config, None);
-        let spec = r.route(Some("ipa")).continuous.unwrap();
+        let spec = r.raw("ipa").unwrap().continuous.unwrap();
         assert_eq!(spec.server_url, "http://localhost:30193/");
         assert_eq!(spec.language, None);
         assert_eq!(spec.context, None);

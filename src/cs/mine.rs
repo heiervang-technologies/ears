@@ -241,9 +241,10 @@ pub fn transcript_line(ctx: &Context, transcript: &str) -> Option<Line> {
         },
         // Utterances go to `ears look` before commands are parsed.
         // So do dev mode's, to ears-dev: a letter, not commands.
-        ModeKind::Vision | ModeKind::Dev => None,
+        // Mute keeps nothing; IPA's words are matched as dictation's.
+        ModeKind::Vision | ModeKind::Dev | ModeKind::Mute => None,
         // Command mode does not come here; treat it as dictation if it does.
-        ModeKind::Dictation | ModeKind::Command => {
+        ModeKind::Dictation | ModeKind::Ipa | ModeKind::Command => {
             dictation_line(ctx.commands, transcript, &said, run, mode)
         }
     }

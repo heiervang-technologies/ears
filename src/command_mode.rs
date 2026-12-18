@@ -185,12 +185,34 @@ fn builtins() -> Vec<Action> {
             Effect::Leave,
             &["command", "command mode", "exit command mode"],
         ),
-        // Colour words, as outside command mode (purple is this mode).
+        // Colour words, as outside command mode (yellow is this mode).
+        // The names are new with the colours: anchors taught to the old
+        // "orange" (standby) are not carried over to IPA mode.
         a(
-            "orange",
+            "white",
+            Effect::Colour(crate::colour_mode::Colour::White),
+            // "out": out of command mode, into idle
+            &[
+                "white",
+                "white mode",
+                "out",
+                "idle",
+                "idle mode",
+                "passive",
+                "passive mode",
+                "standby",
+            ],
+        ),
+        a(
+            "ipa",
             Effect::Colour(crate::colour_mode::Colour::Orange),
-            // "out": out of command mode, into standby
-            &["orange", "orange mode", "out", "passive", "passive mode"],
+            &["orange", "orange mode", "ipa mode"],
+        ),
+        a(
+            "red",
+            Effect::Colour(crate::colour_mode::Colour::Red),
+            // Not "mute" alone: configs have it for the sound.
+            &["red", "red mode", "mute mode", "mute ears", "ears mute"],
         ),
         a(
             "blue",
@@ -207,9 +229,9 @@ fn builtins() -> Vec<Action> {
             ],
         ),
         a(
-            "yellow",
-            Effect::Colour(crate::colour_mode::Colour::Yellow),
-            &["yellow", "yellow mode"],
+            "green",
+            Effect::Colour(crate::colour_mode::Colour::Green),
+            &["green", "green mode"],
         ),
         a(
             "dev",
@@ -1701,14 +1723,27 @@ run = ["playerctl", "next"]
     }
 
     #[test]
-    fn out_goes_to_standby() {
+    fn out_goes_to_idle() {
         let (_, actions) = parse_actions(DEFAULT_ACTIONS).unwrap();
-        let orange = actions.iter().find(|a| a.name == "orange").unwrap();
+        let white = actions.iter().find(|a| a.name == "white").unwrap();
         assert_eq!(
-            orange.effect,
+            white.effect,
+            Effect::Colour(crate::colour_mode::Colour::White)
+        );
+        assert!(white.text.iter().any(|t| t == "out"));
+        let by = |name: &str| actions.iter().find(|a| a.name == name).unwrap();
+        assert_eq!(
+            by("ipa").effect,
             Effect::Colour(crate::colour_mode::Colour::Orange)
         );
-        assert!(orange.text.iter().any(|t| t == "out"));
+        assert_eq!(
+            by("red").effect,
+            Effect::Colour(crate::colour_mode::Colour::Red)
+        );
+        assert_eq!(
+            by("green").effect,
+            Effect::Colour(crate::colour_mode::Colour::Green)
+        );
     }
 
     #[test]
@@ -1721,7 +1756,7 @@ run = ["playerctl", "next"]
         assert!(by("blue").text.iter().any(|t| t == "typing"));
         // "write" alone sounds like "right", the arrow key.
         assert!(!by("blue").text.iter().any(|t| t == "write"));
-        assert!(by("orange").text.iter().any(|t| t == "passive"));
+        assert!(by("white").text.iter().any(|t| t == "passive"));
         // No two actions share a phrasing.
         let mut seen = std::collections::HashMap::new();
         for a in &actions {

@@ -5,17 +5,21 @@
 the microphone open, and moves like liquid with your voice.
 
   off        a dim grey line: nothing is recorded
-  listening  cyan: what you say is typed where the cursor is
-             yellow: it goes to the talking stick (agent-tools `talking-stick listen`)
+  listening  cyan (blue, write mode): what you say is typed where the cursor is
+             orange (IPA mode): typed as IPA phones; mode words still act
+             green (stick mode): it goes to the talking stick (agent-tools `talking-stick listen`)
              green, the call: you answered an agent's call (it asked for
              the talking stick); what you say goes to that agent alone
              pale blue: typing is off and nothing takes it
-             green: a push-to-talk voice command (ears-embed) is recording
-             violet: command mode ("command" said alone): speech is routed
-             to actions by embedding, nothing is typed; dim violet,
+             yellow: a push-to-talk voice command (ears-embed) is recording
+             yellow: command mode ("command" or "yellow" said alone): speech is routed
+             to actions by embedding, nothing is typed; dim yellow,
              pulsing, while its embeddings still load (only exact action
              names fire until then)
-  standby    orange: the mic is open, but only the wake phrase is acted on
+  standby    white (idle mode): the mic is open and captioned, nothing is
+             typed; mode words and the wake phrase act
+  mute       red, steady: nothing is typed, captioned or kept; only the
+             wake phrase and colour words act
   fault      red, breathing slowly: the mic is open but ears is not hearing
              (no audio arriving, capture stopped), its health report has
              gone stale, or the ASR server is down; words will not arrive
@@ -24,8 +28,8 @@ the microphone open, and moves like liquid with your voice.
              likely bypassed), the ASR server is slow or ears fell back to a
              worse path, or the mic delivers silence
 
-Decisions (red): while `ears decide` has a question open, the line turns
-red and the question and its options float above the subtitles; read one
+Decisions (purple): while `ears decide` has a question open, the line turns
+purple and the question and its options float above the subtitles; read one
 out (or its number). The one taken swells and the rest fall back; what
 matched nothing shakes the row and shows as "? what was heard". A decision
 with room for your own answer (--other) shows it in place of that line.
@@ -119,6 +123,16 @@ def embed_recording() -> bool:
         return False
 
 
+def ears_mode() -> str | None:
+    """The VAD mode in ears' mode.json ("dictation", "ipa", "mute", ...)."""
+    try:
+        with open(os.path.join(EARS_RUN, "mode.json")) as f:
+            m = json.load(f)
+    except (OSError, ValueError):
+        return None
+    return m.get("mode") if isinstance(m, dict) else None
+
+
 def state() -> str:
     if embed_recording():
         return "listening"
@@ -128,6 +142,8 @@ def state() -> str:
         os.kill(pid, 0)
     except (OSError, ValueError, IndexError):
         return "off"
+    if ears_mode() == "mute":
+        return "mute"
     return "standby" if os.path.exists(os.path.join(EARS_RUN, "vad.standby")) else "listening"
 
 
@@ -207,7 +223,8 @@ def route() -> str:
     """Where VAD sends words: the cursor, the talking stick, a call, or nowhere
     (typing off and nobody listening: they are only published), a
     push-to-talk voice command (ears-embed), actions (command mode), or the
-    answer to an open decision (red; it takes every utterance). Vision
+    answer to an open decision (purple; it takes every utterance). IPA mode
+    (orange) is the cursor, typed as IPA. Vision
     mode (pink) outranks its own confirming decision."""
     if vision() is not None or os.path.exists(os.path.join(EARS_RUN, "vad.vision")):
         return "vision"
@@ -220,7 +237,7 @@ def route() -> str:
     if on_call():
         return "call"
     if typing_on():
-        return "cursor"
+        return "ipa" if ears_mode() == "ipa" else "cursor"
     return "stick" if stick_listening() else "none"
 
 
@@ -345,8 +362,8 @@ def diagnose(h: dict | None, now_ms: int | None = None) -> tuple[str | None, str
 
 def captioned(s: str, where: str) -> bool:
     """Subtitles show in the current mode: the marker ears keeps while they
-    are on lists the modes they show in (`subtitle_modes`)."""
-    if s == "off":
+    are on lists the modes they show in (`subtitle_modes`). Mute never."""
+    if s in ("off", "mute"):
         return False
     try:
         with open(os.path.join(EARS_RUN, "subtitles.on")) as f:
@@ -359,18 +376,26 @@ def captioned(s: str, where: str) -> bool:
 
 
 FAULT_TONE = "#f05a5a"
-# Steady where a fault breathes, and deeper.
-DECIDE_TONE = "#ff3344"
+# A decision (`ears decide`): purple.
+DECIDE_TONE = "#a855f7"
+# Mute: red, steady (a fault breathes).
+MUTE_TONE = "#e11d48"
+# Idle (standby): white.
+IDLE_TONE = "#e5e7eb"
+# Command mode: yellow.
+COMMAND_YELLOW = "#facc15"
 # Vision mode (`ears look`): pink, since cyan is dictation's.
 VISION_TONE = "#ff4fd8"
-COMMAND_TONE = "#a78bfa"
-# Command mode while its embeddings load: the same violet, dimmed (the
+COMMAND_TONE = COMMAND_YELLOW
+# Command mode while its embeddings load: the same yellow, dimmed (the
 # scene also pulses it); exact action names already fire.
-COMMAND_LOADING_TONE = "#6f5ca8"
+COMMAND_LOADING_TONE = "#8a7414"
 
 
 def tone(s: str, where: str, fault: str | None, loading: bool = False) -> str:
     """The colour the line is drawn in: the one palette for every consumer."""
+    if s == "mute":
+        return MUTE_TONE
     if s != "off" and fault:
         return FAULT_TONE
     if s != "off" and where == "decide":
@@ -378,12 +403,12 @@ def tone(s: str, where: str, fault: str | None, loading: bool = False) -> str:
     if where == "vision":
         return VISION_TONE
     if s == "standby":
-        return "#ff9e1f"
+        return IDLE_TONE
     if s != "listening":
         return "#6b7280"
     if where == "embed" and loading:
         return COMMAND_LOADING_TONE
-    return {"stick": "#facc15", "call": "#22c55e", "command": "#1fe88a", "embed": COMMAND_TONE,
+    return {"stick": "#22c55e", "call": "#22c55e", "command": COMMAND_YELLOW, "embed": COMMAND_TONE, "ipa": "#ff9e1f",
             "none": "#8fb8c4"}.get(where, "#22d3ee")
 
 
@@ -1492,7 +1517,7 @@ ShellRoot {
                 maximumLineCount: 2
                 textFormat: Text.StyledText
                 font.pixelSize: 24
-                // The mode's colour, like the line: violet in command mode, and so on.
+                // The mode's colour, like the line: yellow in command mode, and so on.
                 // A command is radiant: brighter, bolder, opaque, glowing in its tone.
                 color: root.subCommand ? Qt.lighter(root.tone, 1.35) : root.tone
                 font.weight: root.subCommand ? Font.Bold : Font.Normal
@@ -1763,7 +1788,7 @@ ShellRoot {
                     anchors.horizontalCenter: parent.horizontalCenter
                     text: asked.shown ? asked.shown.question : ""
                     font.pixelSize: 22
-                    color: "#ffd5d8"
+                    color: "#eddcff"
                     opacity: 0.9
                     style: Text.Outline
                     styleColor: Qt.rgba(0, 0, 0, 0.55)
@@ -1837,7 +1862,7 @@ ShellRoot {
                     visible: asked.missed !== ""
                     text: "? " + asked.missed
                     font.pixelSize: 16
-                    color: "#ffd5d8"
+                    color: "#eddcff"
                     opacity: 0.7
                     style: Text.Outline
                     styleColor: Qt.rgba(0, 0, 0, 0.6)

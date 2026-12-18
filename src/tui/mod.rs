@@ -113,17 +113,17 @@ pub async fn start_vad_pipeline(
 )> {
     // The dictation language: chosen at runtime (`ears language`, "set
     // language ..."), else the keyboard layout's, else the configured one.
-    // A raw language (IPA) keeps the word server for modes and commands.
+    // IPA mode (orange) types `language_servers.ipa`; the words stay here.
     let detected = KeyboardLayout::detect_language().or_else(|| config.language.clone());
     let router = crate::language::Router::new(config, detected);
     let language_state = crate::language::state_path();
     let route = router.route(crate::language::load().as_deref());
-    let (server_url, configured_model) = config.resolve_server(route.word_language.as_deref());
+    let (server_url, configured_model) = config.resolve_server(route.language.as_deref());
     let continuous = route.continuous.clone();
     let whisper_client = route.words.clone();
-    if let Some(raw) = &route.raw {
-        if let Err(e) = raw.health_check().await {
-            tracing::warn!("Raw language server not reachable: {}", e);
+    if let Some(ipa) = router.raw(crate::streaming_engine::IPA) {
+        if let Err(e) = ipa.client.health_check().await {
+            tracing::warn!("IPA language server not reachable: {}", e);
         }
     }
 
@@ -184,6 +184,9 @@ pub async fn start_vad_pipeline(
     engine.set_event_sender(event_tx);
     engine.set_health(health.clone());
     engine.set_continuous(continuous);
+    engine.set_idle_after(Some(std::time::Duration::from_secs(
+        config.vad.idle_after_s,
+    )));
     engine.set_language_router(
         router,
         language_state,
